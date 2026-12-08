@@ -295,6 +295,56 @@ class PlexPlayQueueLauncher extends MediaListPlaybackLauncher {
     );
   }
 
+  /// Play an ordered list of items as one server-side queue (the companion
+  /// remote's `playQueue`). PMS keeps the URI's order, so the list plays as
+  /// sent, and the first item resumes like a normal Play. [beforeLaunch] runs
+  /// once the queue holds items, after the loading dialog has closed, so a
+  /// list that queues nothing leaves the current playback alone; returning
+  /// false cancels the launch (a newer remote command took over).
+  Future<PlayQueueResult> launchFromRatingKeys({
+    required List<String> ratingKeys,
+    Future<bool> Function()? beforeLaunch,
+    bool Function()? isLaunchCurrent,
+    bool showLoadingIndicator = true,
+  }) {
+    if (ratingKeys.isEmpty) return Future.value(const PlayQueueEmpty());
+    final abort = AbortController();
+
+    return executeWithLoading(
+      context: context,
+      showLoading: showLoadingIndicator,
+      actionLabel: t.common.play,
+      abort: abort,
+      execute: (dismissLoading) async {
+        final uri = await client.buildMetadataUri(ratingKeys.join(','));
+        abort.throwIfAborted();
+
+        var playQueue = await client.createPlayQueue(uri: uri, type: 'video');
+        abort.throwIfAborted();
+        playQueue = await _refetchIfEmpty(playQueue);
+        abort.throwIfAborted();
+
+        await dismissLoading();
+        abort.throwIfAborted();
+        if (playQueue.items?.isNotEmpty != true) return const PlayQueueEmpty();
+        if (beforeLaunch != null && !await beforeLaunch()) return const PlayQueueCancelled();
+        if (!context.mounted && navigateForTesting == null) return const PlayQueueError('Context not mounted');
+
+        return _launchFromQueue(
+          playQueue: playQueue,
+          // No container owns an ad-hoc list; a key no show or playlist can
+          // share keeps the episode-queue rebuild from treating it as theirs.
+          ratingKey: 'remote-queue-${playQueue.playQueueID}',
+          serverId: serverIdOrNull(serverId),
+          serverName: serverName,
+          shuffle: false,
+          copyServerInfo: true,
+          isLaunchCurrent: isLaunchCurrent,
+        );
+      },
+    );
+  }
+
   /// Shuffle the whole library section. PMS expands a show section to its
   /// episodes when it builds the queue, so one URI serves movie and show
   /// libraries alike.
@@ -378,10 +428,13 @@ class PlexPlayQueueLauncher extends MediaListPlaybackLauncher {
     String? libraryTitle,
     MediaItem? selectedItem,
     bool copyServerInfo = false,
+    bool Function()? isLaunchCurrent,
   }) async {
     if (playQueue == null || playQueue.items == null || playQueue.items!.isEmpty) {
       return const PlayQueueEmpty();
     }
+    // Fork (#114): a newer remote command took over; leave its queue alone.
+    if (isLaunchCurrent?.call() == false) return const PlayQueueCancelled();
 
     if (!context.mounted && navigateForTesting == null) {
       return const PlayQueueError('Context not mounted');
@@ -436,7 +489,12 @@ class PlexPlayQueueLauncher extends MediaListPlaybackLauncher {
     if (navigateForTesting != null) {
       await navigateForTesting!(itemToPlay);
     } else {
-      await navigateToVideoPlayer(context, metadata: itemToPlay, resolveWatchState: !stripResumeOffset);
+      await navigateToVideoPlayer(
+        context,
+        metadata: itemToPlay,
+        resolveWatchState: !stripResumeOffset,
+        isLaunchCurrent: isLaunchCurrent,
+      );
     }
 
     return const PlayQueueSuccess();

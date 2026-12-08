@@ -255,6 +255,18 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
       );
     }
 
+    // Fork (#110, #37): a call or another app paused the video, and it stays
+    // paused until Play. Drop the play intent so the OS media controls show
+    // Play instead of a buffering spinner, and a later seek or reload does not
+    // start it again.
+    _playerStreamSubscriptions.add(
+      currentPlayer.streams.audioFocusPause.listen((_) {
+        if (!mounted || player != currentPlayer) return;
+        _playbackIntentShouldPlay = false;
+        _mediaControls.pushPlaybackState();
+      }),
+    );
+
     _playerStreamSubscriptions.add(
       currentPlayer.streams.playbackRestart.listen((_) async {
         if (!mounted || player != currentPlayer) return;

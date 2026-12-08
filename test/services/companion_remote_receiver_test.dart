@@ -275,8 +275,93 @@ void main() {
       RemoteCommandType.setFullscreen: 54,
       RemoteCommandType.switchProfile: 55,
       RemoteCommandType.switchProfileResult: 56,
+      RemoteCommandType.playQueue: 57,
     };
     expected.forEach((type, index) => expect(type.index, index, reason: type.name));
+  });
+
+  group('playQueue', () {
+    test('accepts numeric ratingKeys as strings or ints, in order', () {
+      expect(parsePlayQueueRatingKeys(['11', 22, '33']), ['11', '22', '33']);
+    });
+
+    test('rejects the whole list when anything is off', () {
+      expect(parsePlayQueueRatingKeys(null), isNull);
+      expect(parsePlayQueueRatingKeys('11,22'), isNull);
+      expect(parsePlayQueueRatingKeys(const []), isNull);
+      // A comma or slash would change which items the metadata URI names.
+      expect(parsePlayQueueRatingKeys(['11,22']), isNull);
+      expect(parsePlayQueueRatingKeys(['11/children']), isNull);
+      expect(parsePlayQueueRatingKeys(['11', '']), isNull);
+      expect(parsePlayQueueRatingKeys(['11', -2]), isNull);
+      expect(parsePlayQueueRatingKeys(['11', 2.5]), isNull);
+      // Not a key Plex hands out: zero, a leading zero, more than 10 digits.
+      expect(parsePlayQueueRatingKeys(['0']), isNull);
+      expect(parsePlayQueueRatingKeys([0]), isNull);
+      expect(parsePlayQueueRatingKeys(['007']), isNull);
+      expect(parsePlayQueueRatingKeys(['12345678901']), isNull);
+      expect(parsePlayQueueRatingKeys([12345678901]), isNull);
+      expect(parsePlayQueueRatingKeys(['1234567890', 1234567890]), ['1234567890', '1234567890']);
+      expect(parsePlayQueueRatingKeys(List.filled(maxPlayQueueItems + 1, '1')), isNull);
+      expect(parsePlayQueueRatingKeys(List.filled(maxPlayQueueItems, '1')), hasLength(maxPlayQueueItems));
+    });
+
+    testWidgets('hands the server and keys to its callback', (tester) async {
+      final receiver = CompanionRemoteReceiver.instance;
+      final calls = <(String, List<String>)>[];
+      receiver.onPlayQueueAction = (serverId, keys) => calls.add((serverId, keys));
+      addTearDown(() => receiver.onPlayQueueAction = null);
+
+      receiver.handleCommand(
+        const RemoteCommand(
+          type: RemoteCommandType.playQueue,
+          data: {
+            'serverId': 'machine-1',
+            'ratingKeys': ['11', '22'],
+          },
+        ),
+        null,
+      );
+      // Missing server, or a bad key: nothing starts.
+      receiver.handleCommand(
+        const RemoteCommand(
+          type: RemoteCommandType.playQueue,
+          data: {
+            'ratingKeys': ['11'],
+          },
+        ),
+        null,
+      );
+      receiver.handleCommand(
+        const RemoteCommand(
+          type: RemoteCommandType.playQueue,
+          data: {
+            'serverId': 'machine-1',
+            'ratingKeys': ['11', 'x'],
+          },
+        ),
+        null,
+      );
+      // A server id of the wrong type or a blank one: nothing starts, nothing throws.
+      for (final serverId in <Object>[123, ' ']) {
+        receiver.handleCommand(
+          RemoteCommand(
+            type: RemoteCommandType.playQueue,
+            data: {
+              'serverId': serverId,
+              'ratingKeys': ['11'],
+            },
+          ),
+          null,
+        );
+      }
+      await tester.pump();
+
+      // Records compare a list by identity, so check the fields one by one.
+      expect(calls, hasLength(1));
+      expect(calls.single.$1, 'machine-1');
+      expect(calls.single.$2, ['11', '22']);
+    });
   });
 
   testWidgets('setSecondarySubtitleTrack passes criteria to its own callback', (tester) async {

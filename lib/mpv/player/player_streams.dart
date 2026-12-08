@@ -152,6 +152,11 @@ class PlayerStreams {
   /// [Media.uri].
   final Stream<String> trackTransition;
 
+  /// Fork (#110, #37): emits when Android paused a video because a call or
+  /// another app took the sound. The video stays paused until Play, so the
+  /// screen treats it as the user's own pause. Android video players only.
+  final Stream<void> audioFocusPause;
+
   const PlayerStreams({
     required this.playing,
     required this.completed,
@@ -182,5 +187,6 @@ class PlayerStreams {
     this.hdrOutputChanged = const Stream<void>.empty(),
     required this.backendSwitched,
     this.trackTransition = const Stream<String>.empty(),
+    this.audioFocusPause = const Stream<void>.empty(),
   });
 }

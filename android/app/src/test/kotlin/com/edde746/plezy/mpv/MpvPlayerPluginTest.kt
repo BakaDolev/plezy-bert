@@ -568,6 +568,128 @@ class MpvPlayerPluginTest {
   }
 
   @Test
+  fun videoStaysPausedWhenFocusReturnsUntilAnExplicitResume() {
+    val writes = ConcurrentLinkedQueue<Pair<String, String>>()
+    val focusResumeCallbacks = AtomicInteger()
+    val core = testVideoCore { name, value -> writes += name to value }
+    val focusManager = testAudioFocusManager(core, focusResumeCallbacks)
+    setCoreField(core, "audioFocusManager", focusManager)
+    setBoolean(core, "videoSuspendedForBackground", true)
+    setBoolean(core, "desiredPaused", false)
+    setBoolean(core, "cachedPaused", false)
+
+    // A short-video app or a call takes the sound, then lets it go (#110, #37).
+    dispatchAudioFocusChange(focusManager, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+    awaitCondition { writes.contains("pause" to "yes") }
+    dispatchAudioFocusChange(focusManager, AudioManager.AUDIOFOCUS_GAIN)
+    shadowOf(Looper.getMainLooper()).idle()
+    assertEquals(1, focusResumeCallbacks.get())
+
+    // A reload re-requests focus: still no resume.
+    setNextAudioFocusRequestResponse(focusManager, AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+    assertTrue(core.requestAudioFocus())
+    shadowOf(Looper.getMainLooper()).idle()
+    assertEquals(listOf("pause" to "yes"), writes.toList())
+    assertEquals(true, getBoolean(core, "pausedForAudioFocusLoss"))
+
+    setNextAudioFocusRequestResponse(focusManager, AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+    var outcome: Result<Unit>? = null
+    core.setProperty("pause", "no") { outcome = it }
+    awaitCondition { outcome != null }
+
+    assertTrue(outcome?.isSuccess == true)
+    assertEquals(listOf("pause" to "yes", "pause" to "no"), writes.toList())
+    assertEquals(false, getBoolean(core, "pausedForAudioFocusLoss"))
+  }
+
+  @Test
+  fun focusPauseTellsTheScreenForVideoButNotForMusic() {
+    for (audioOnly in listOf(false, true)) {
+      val writes = ConcurrentLinkedQueue<Pair<String, String>>()
+      val events = ConcurrentLinkedQueue<String>()
+      val writer: suspend (String, String) -> Unit = { name, value -> writes += name to value }
+      val core = if (audioOnly) testCore(writer) else testVideoCore(writer)
+      core.delegate = object : PlayerDelegate {
+        override fun onPropertyChange(name: String, value: Any?) = Unit
+        override fun onEvent(name: String, data: Map<String, Any>?) {
+          events.add(name)
+        }
+      }
+      val focusManager = testAudioFocusManager(core, AtomicInteger())
+      setCoreField(core, "audioFocusManager", focusManager)
+      if (!audioOnly) setBoolean(core, "videoSuspendedForBackground", true)
+      setBoolean(core, "desiredPaused", false)
+      setBoolean(core, "cachedPaused", false)
+
+      // A call or another app takes the sound (#110, #37). Music resumes by
+      // itself later, so only a video tells the screen it is now paused.
+      dispatchAudioFocusChange(focusManager, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+      // Sent once the pause is written, from the write itself.
+      awaitCondition { writes.contains("pause" to "yes") && (audioOnly || "audio-focus-pause" in events) }
+      shadowOf(Looper.getMainLooper()).idle()
+      assertEquals("audioOnly=$audioOnly", if (audioOnly) 0 else 1, events.count { it == "audio-focus-pause" })
+
+      // Play pressed during the call: focus is refused, so a video stays paused
+      // and says so again.
+      setNextAudioFocusRequestResponse(focusManager, AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+      var outcome: Result<Unit>? = null
+      core.setProperty("pause", "no") { outcome = it }
+      awaitCondition { outcome != null }
+      shadowOf(Looper.getMainLooper()).idle()
+      assertEquals(listOf("pause" to "yes"), writes.toList())
+      assertEquals("audioOnly=$audioOnly", if (audioOnly) 0 else 2, events.count { it == "audio-focus-pause" })
+
+      // Already paused by the user: a later loss sends nothing.
+      setBoolean(core, "desiredPaused", true)
+      dispatchAudioFocusChange(focusManager, AudioManager.AUDIOFOCUS_LOSS)
+      shadowOf(Looper.getMainLooper()).idle()
+      assertEquals("audioOnly=$audioOnly", if (audioOnly) 0 else 2, events.count { it == "audio-focus-pause" })
+    }
+  }
+
+  @Test
+  fun explicitResumeClaimsFocusLostWhilePaused() {
+    val writes = ConcurrentLinkedQueue<Pair<String, String>>()
+    val focusResumeCallbacks = AtomicInteger()
+    val core = testVideoCore { name, value -> writes += name to value }
+    val focusManager = testAudioFocusManager(core, focusResumeCallbacks)
+    setCoreField(core, "audioFocusManager", focusManager)
+    setBoolean(core, "videoSuspendedForBackground", true)
+    // Plezy held the sound before the user paused.
+    setNextAudioFocusRequestResponse(focusManager, AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+    assertTrue(core.requestAudioFocus())
+    assertTrue(focusManager.hasFocus)
+    var pauseOutcome: Result<Unit>? = null
+    core.setProperty("pause", "yes") { pauseOutcome = it }
+    awaitCondition { pauseOutcome != null }
+
+    // Another app takes full focus while the user has Plezy paused: no
+    // focus-loss pause is recorded, but the focus is gone (#37).
+    dispatchAudioFocusChange(focusManager, AudioManager.AUDIOFOCUS_LOSS)
+    assertEquals(false, getBoolean(core, "pausedForAudioFocusLoss"))
+    assertFalse(focusManager.hasFocus)
+
+    // During a call the claim is refused: stay paused, nothing written.
+    setNextAudioFocusRequestResponse(focusManager, AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+    var deniedOutcome: Result<Unit>? = null
+    core.setProperty("pause", "no") { deniedOutcome = it }
+    awaitCondition { deniedOutcome != null }
+    assertTrue(deniedOutcome?.isSuccess == true)
+    assertEquals(0, writes.count { it == "pause" to "no" })
+    assertEquals(true, getBoolean(core, "pausedForAudioFocusLoss"))
+
+    setNextAudioFocusRequestResponse(focusManager, AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+    var outcome: Result<Unit>? = null
+    core.setProperty("pause", "no") { outcome = it }
+    awaitCondition { outcome != null }
+
+    assertTrue(outcome?.isSuccess == true)
+    assertTrue(focusManager.hasFocus)
+    assertEquals(1, writes.count { it == "pause" to "no" })
+    assertEquals(false, getBoolean(core, "pausedForAudioFocusLoss"))
+  }
+
+  @Test
   fun freshFocusLossAfterExplicitClaimPreventsThePendingResumeWrite() {
     val writes = ConcurrentLinkedQueue<Pair<String, String>>()
     val blockerStarted = CountDownLatch(1)

@@ -375,8 +375,9 @@ extension _VideoPlayerPlaybackStartMethods on VideoPlayerScreenState {
                 _hiddenForBackground = true;
                 unawaited(activePlayer.setVisible(false, restoreOnWindowVisible: Platform.isMacOS));
               }
-              // Then pause (resumable from the notification).
-              if (activePlayer.state.playing) {
+              // Then pause (resumable from the notification). Also while it
+              // buffers: not playing yet, but it would start once buffered.
+              if (activePlayer.state.playing || _playbackIntentShouldPlay) {
                 unawaited(_pauseWithPlaybackIntent(activePlayer));
               }
             }

@@ -680,6 +680,10 @@ abstract class PlayerBase with PlayerStreamControllersMixin implements Player {
         fileLoadedController.add(null);
         break;
 
+      case 'audio-focus-pause':
+        audioFocusPauseController.add(null);
+        break;
+
       case 'playback-restart':
         if (sourceId != null && sourceId != _activeSourceId) break;
         _state = _state.copyWith(hasRenderedFrame: true);

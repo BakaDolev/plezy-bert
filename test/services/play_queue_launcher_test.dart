@@ -26,9 +26,12 @@ import '../test_helpers/prefs.dart';
 // jellyfin_sequential_launcher_test.dart.
 
 class _StubPlexClient implements PlexClient {
-  _StubPlexClient({this.response, this.gate});
+  _StubPlexClient({this.response, this.gate, this.refetched});
 
   final PlayQueueResponse? response;
+
+  /// What [getPlayQueue] returns when a launch re-reads an empty queue.
+  final PlayQueueResponse? refetched;
 
   /// Holds [createPlayQueue] open until completed, so a test can act while the
   /// launch's loading dialog is up.
@@ -40,6 +43,10 @@ class _StubPlexClient implements PlexClient {
 
   @override
   Future<String> buildFolderUri(String folderKey) async => 'server://machine-1/com.plexapp.plugins.library$folderKey';
+
+  @override
+  Future<String> buildMetadataUri(String ratingKey) async =>
+      'server://machine-1/com.plexapp.plugins.library/library/metadata/$ratingKey';
 
   @override
   Future<PlayQueueResponse> createPlayQueue({
@@ -69,6 +76,17 @@ class _StubPlexClient implements PlexClient {
     createdShowQueues.add((showRatingKey: showRatingKey, shuffle: shuffle));
     return response;
   }
+
+  @override
+  Future<PlayQueueResponse?> getPlayQueue(
+    int playQueueId, {
+    String? center,
+    int window = 50,
+    int includeBefore = 1,
+    int includeAfter = 1,
+    String? librarySectionID,
+    String? librarySectionTitle,
+  }) async => refetched;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -239,6 +257,147 @@ void main() {
       ]);
       expect(playbackState.playQueueId, 73);
       expect(navigated.single.id, 'ep-9');
+    });
+  });
+
+  group('launchFromRatingKeys (companion playQueue)', () {
+    testWidgets('queues the keys in order as one queue and plays its head', (tester) async {
+      final context = await _pumpContext(tester);
+      final item = const MediaItem.plex(id: '11', kind: MediaKind.episode, title: 'First', playQueueItemId: 41);
+      final client = _StubPlexClient(response: _queueWith(item));
+      final playbackState = PlaybackStateProvider();
+      final navigated = <MediaItem>[];
+      final order = <String>[];
+      final launcher = PlexPlayQueueLauncher(
+        context: context,
+        client: client,
+        serverId: 'plex-1',
+        playbackStateForTesting: playbackState,
+        navigateForTesting: (selected) async {
+          order.add('navigate');
+          navigated.add(selected);
+        },
+      );
+
+      final result = await launcher.launchFromRatingKeys(
+        ratingKeys: ['11', '22', '33'],
+        beforeLaunch: () async {
+          order.add('retire');
+          return true;
+        },
+        showLoadingIndicator: false,
+      );
+
+      expect(result, isA<PlayQueueSuccess>());
+      // The old player goes before the new queue is opened.
+      expect(order, ['retire', 'navigate']);
+      expect(client.createdQueues, [
+        (
+          uri: 'server://machine-1/com.plexapp.plugins.library/library/metadata/11,22,33',
+          shuffle: 0,
+          librarySectionID: null,
+        ),
+      ]);
+      expect(playbackState.playQueueId, 73);
+      // Not a show or playlist key, so the episode-queue rebuild can't claim it.
+      expect(playbackState.shuffleContextKey, 'remote-queue-73');
+      expect(navigated.single.id, '11');
+      expect(navigated.single.serverId, 'plex-1');
+    });
+
+    testWidgets('a queue that comes back empty leaves the current playback alone', (tester) async {
+      final context = await _pumpContext(tester);
+      final client = _StubPlexClient(
+        response: PlayQueueResponse(playQueueID: 74, playQueueShuffled: false, playQueueTotalCount: 0, items: const []),
+        refetched: PlayQueueResponse(
+          playQueueID: 74,
+          playQueueShuffled: false,
+          playQueueTotalCount: 0,
+          items: const [],
+        ),
+      );
+      var retired = false;
+      final launcher = PlexPlayQueueLauncher(
+        context: context,
+        client: client,
+        playbackStateForTesting: PlaybackStateProvider(),
+        navigateForTesting: (_) async => fail('must not navigate'),
+      );
+
+      final result = await launcher.launchFromRatingKeys(
+        ratingKeys: ['999999999'],
+        beforeLaunch: () async => retired = true,
+        showLoadingIndicator: false,
+      );
+
+      expect(result, isA<PlayQueueEmpty>());
+      expect(retired, isFalse);
+    });
+
+    testWidgets('a newer remote command cancels the launch before anything opens', (tester) async {
+      final context = await _pumpContext(tester);
+      const item = MediaItem.plex(id: '11', kind: MediaKind.episode, title: 'First', playQueueItemId: 41);
+      final client = _StubPlexClient(response: _queueWith(item));
+      final playbackState = PlaybackStateProvider();
+      final launcher = PlexPlayQueueLauncher(
+        context: context,
+        client: client,
+        playbackStateForTesting: playbackState,
+        navigateForTesting: (_) async => fail('must not navigate'),
+      );
+
+      final result = await launcher.launchFromRatingKeys(
+        ratingKeys: ['11'],
+        beforeLaunch: () async => false,
+        showLoadingIndicator: false,
+      );
+
+      expect(result, isA<PlayQueueCancelled>());
+      expect(playbackState.playQueueId, isNull);
+    });
+
+    testWidgets('a newer remote command after the retire still stops the launch', (tester) async {
+      final context = await _pumpContext(tester);
+      const item = MediaItem.plex(id: '11', kind: MediaKind.episode, title: 'First', playQueueItemId: 41);
+      final client = _StubPlexClient(response: _queueWith(item));
+      final playbackState = PlaybackStateProvider();
+      var current = true;
+      final launcher = PlexPlayQueueLauncher(
+        context: context,
+        client: client,
+        playbackStateForTesting: playbackState,
+        navigateForTesting: (_) async => fail('must not navigate'),
+      );
+
+      final result = await launcher.launchFromRatingKeys(
+        ratingKeys: ['11'],
+        // The retire lets a newer command in.
+        beforeLaunch: () async {
+          current = false;
+          return true;
+        },
+        isLaunchCurrent: () => current,
+        showLoadingIndicator: false,
+      );
+
+      expect(result, isA<PlayQueueCancelled>());
+      expect(playbackState.playQueueId, isNull);
+    });
+
+    testWidgets('an empty list starts nothing', (tester) async {
+      final context = await _pumpContext(tester);
+      final client = _StubPlexClient();
+      final launcher = PlexPlayQueueLauncher(
+        context: context,
+        client: client,
+        playbackStateForTesting: PlaybackStateProvider(),
+        navigateForTesting: (_) async => fail('must not navigate'),
+      );
+
+      final result = await launcher.launchFromRatingKeys(ratingKeys: const [], showLoadingIndicator: false);
+
+      expect(result, isA<PlayQueueEmpty>());
+      expect(client.createdQueues, isEmpty);
     });
   });
 

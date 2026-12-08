@@ -33,6 +33,7 @@ mixin PlayerStreamControllersMixin {
   final hdrOutputChangedController = StreamController<void>.broadcast();
   final backendSwitchedController = StreamController<void>.broadcast();
   final trackTransitionController = StreamController<String>.broadcast();
+  final audioFocusPauseController = StreamController<void>.broadcast();
 
   PlayerStreams createStreams() {
     return PlayerStreams(
@@ -65,6 +66,7 @@ mixin PlayerStreamControllersMixin {
       backendSwitched: backendSwitchedController.stream,
       hdrOutputChanged: hdrOutputChangedController.stream,
       trackTransition: trackTransitionController.stream,
+      audioFocusPause: audioFocusPauseController.stream,
     );
   }
 
@@ -98,5 +100,6 @@ mixin PlayerStreamControllersMixin {
     await backendSwitchedController.close();
     await hdrOutputChangedController.close();
     await trackTransitionController.close();
+    await audioFocusPauseController.close();
   }
 }

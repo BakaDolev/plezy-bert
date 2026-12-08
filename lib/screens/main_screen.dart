@@ -49,6 +49,7 @@ import '../providers/libraries_provider.dart';
 import '../providers/playback_state_provider.dart';
 import '../providers/seerr_account_provider.dart';
 import '../services/media_list_playback_launcher.dart';
+import '../services/play_queue_launcher.dart';
 import 'video_player_screen.dart';
 import '../widgets/settings_builder.dart';
 import '../widgets/tv_virtual_keyboard.dart';
@@ -1034,6 +1035,7 @@ class _MainScreenState extends State<MainScreen>
       ),
     );
     receiver.onPlayMediaAction = (serverId, ratingKey, offset) async {
+      final launch = ++_remoteLaunchGeneration;
       try {
         final multiServer = context.read<MultiServerProvider>();
         final client = multiServer.getClientForServer(ServerId(serverId));
@@ -1042,18 +1044,26 @@ class _MainScreenState extends State<MainScreen>
           return;
         }
         final metadata = await client.fetchItem(ratingKey);
-        if (metadata == null || !mounted) return;
+        if (metadata == null || !mounted || launch != _remoteLaunchGeneration) return;
         // Honor an explicit start offset (jump to a clip); otherwise resume via
         // watch state like the in-app Play button.
         final item = (offset != null && offset > 0) ? metadata.copyWith(viewOffsetMs: offset) : metadata;
         await _retireActivePlayerForRemote('playMedia');
-        if (!mounted) return;
-        unawaited(navigateToVideoPlayer(context, metadata: item, resolveWatchState: offset == null || offset <= 0));
+        if (!mounted || launch != _remoteLaunchGeneration) return;
+        unawaited(
+          navigateToVideoPlayer(
+            context,
+            metadata: item,
+            resolveWatchState: offset == null || offset <= 0,
+            isLaunchCurrent: () => launch == _remoteLaunchGeneration,
+          ),
+        );
       } catch (e) {
         appLogger.e('Companion remote playMedia: failed to start playback', error: e);
       }
     };
     receiver.onShuffleMediaAction = (serverId, ratingKey) async {
+      final launch = ++_remoteLaunchGeneration;
       try {
         final multiServer = context.read<MultiServerProvider>();
         final client = multiServer.getClientForServer(ServerId(serverId));
@@ -1062,12 +1072,44 @@ class _MainScreenState extends State<MainScreen>
           return;
         }
         final metadata = await client.fetchItem(ratingKey);
-        if (metadata == null || !mounted) return;
+        if (metadata == null || !mounted || launch != _remoteLaunchGeneration) return;
         await _retireActivePlayerForRemote('shuffleMedia');
-        if (!mounted) return;
+        if (!mounted || launch != _remoteLaunchGeneration) return;
         await MediaListPlaybackLauncher.forItem(context, metadata).launchShuffledShow(metadata: metadata);
       } catch (e) {
         appLogger.e('Companion remote shuffleMedia: failed', error: e);
+      }
+    };
+    receiver.onPlayQueueAction = (serverId, ratingKeys) async {
+      final launch = ++_remoteLaunchGeneration;
+      try {
+        final client = context.read<MultiServerProvider>().getPlexClientForServer(ServerId(serverId));
+        if (client == null) {
+          appLogger.w('Companion remote playQueue: Plex server $serverId not available');
+          return;
+        }
+        final result = await PlexPlayQueueLauncher(context: context, client: client, serverId: serverId)
+            .launchFromRatingKeys(
+              ratingKeys: ratingKeys,
+              // The video keeps playing while the queue is built; no dialog
+              // over it.
+              showLoadingIndicator: false,
+              // Only once the queue holds something: a list of unknown keys
+              // must not stop what is playing. A newer remote command wins.
+              beforeLaunch: () async {
+                if (launch != _remoteLaunchGeneration) return false;
+                await _retireActivePlayerForRemote('playQueue');
+                return mounted && launch == _remoteLaunchGeneration;
+              },
+              isLaunchCurrent: () => mounted && launch == _remoteLaunchGeneration,
+            );
+        if (result is PlayQueueError) {
+          appLogger.w('Companion remote playQueue: ${ratingKeys.length} items did not start', error: result.error);
+        } else if (result is! PlayQueueSuccess) {
+          appLogger.w('Companion remote playQueue: ${ratingKeys.length} items did not start (${result.runtimeType})');
+        }
+      } catch (e) {
+        appLogger.e('Companion remote playQueue: failed', error: e);
       }
     };
     receiver.onSetWatchedAction = (serverId, ratingKey, watched) async {
@@ -1086,6 +1128,10 @@ class _MainScreenState extends State<MainScreen>
       }
     };
   }
+
+  /// Bumped by every remote command that starts playback, so a launch still
+  /// in flight can tell that a newer command took over.
+  int _remoteLaunchGeneration = 0;
 
   /// Close the open player, if any, before a remote starts a different title.
   ///
@@ -1176,6 +1222,7 @@ class _MainScreenState extends State<MainScreen>
         receiver.onSetFullscreen = null;
         receiver.onPlayMediaAction = null;
         receiver.onShuffleMediaAction = null;
+        receiver.onPlayQueueAction = null;
         receiver.onSetWatchedAction = null;
         receiver.navigationOwner = null;
       }

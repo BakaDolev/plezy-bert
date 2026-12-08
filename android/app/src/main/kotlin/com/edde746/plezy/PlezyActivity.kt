@@ -11,6 +11,8 @@ import android.content.res.Configuration
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
@@ -156,10 +158,11 @@ class PlezyActivity : FlutterActivity() {
 
   // Armed while the activity is in PiP. Keyed off ENTER (which reliably precedes
   // both the exit callback and onStop, unlike exit-vs-stop ordering). If the
-  // activity then STOPS while still armed, the user dismissed the PiP window;
-  // expanding back to fullscreen fires onResume first, which disarms. A plain
-  // screen-off (never entered PiP) leaves this false, so background audio is
-  // untouched.
+  // activity is then both STOPPED and OUT of PiP while still armed, the user
+  // dismissed the PiP window; expanding back to fullscreen fires onResume first,
+  // which disarms. A screen-off stops the activity but leaves it in PiP, so it
+  // stays armed. A plain screen-off (never entered PiP) leaves this false, so
+  // background audio is untouched.
   private var pipCloseArmed = false
 
   private fun isAndroidTvDevice(): Boolean = getAndroidTvDetection()["isTv"] as Boolean
@@ -640,6 +643,8 @@ class PlezyActivity : FlutterActivity() {
   }
 
   override fun onDestroy() {
+    // Destroyed with the PiP window gone and no exit callback: still a close.
+    if (!isChangingConfigurations) maybeNotifyPipClosed()
     screensaverState.unregister(this)
     externalPlayerChannel.dispose()
     systemBarsInsetsHost?.setOnApplyWindowInsetsListener(null)
@@ -765,7 +770,9 @@ class PlezyActivity : FlutterActivity() {
     activityStarted = false
     if (isAndroidTvDevice()) flutterSurfaceReconnectPending = true else releaseFlutterSurfaceWhileStopped()
     appIconChannel.onStop()
-    maybeNotifyPipClosed()
+    // Turning the screen off stops the activity too, with the PiP window still
+    // open: not a close (#109). The exit callback resolves the other order.
+    if (!isInPictureInPictureMode) maybeNotifyPipClosed()
     super.onStop()
   }
 
@@ -891,15 +898,25 @@ class PlezyActivity : FlutterActivity() {
     super.onResume()
     // Returning to the foreground (including expanding PiP back to fullscreen)
     // disarms close-detection, so a later background isn't misread as a close.
-    pipCloseArmed = false
+    // Turning the screen back on resumes the PiP window too: not a return, so
+    // it stays armed while still in PiP (#109).
+    if (!isInPictureInPictureMode) pipCloseArmed = false
   }
 
-  // Activity stopped while still armed => the user dismissed the PiP window (an
-  // expand fires onResume first, disarming). Tell Dart to pause; it keeps the
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    // Focus out of PiP means the window was expanded (a dismissed one never
+    // gets focus back), whichever order the resume and the exit came in.
+    if (hasFocus && !isInPictureInPictureMode) pipCloseArmed = false
+  }
+
+  // Stopped and out of PiP while still armed => the user dismissed the PiP window
+  // (an expand fires onResume first, disarming). Tell Dart to pause; it keeps the
   // media notification, so playback resumes from there.
   private fun maybeNotifyPipClosed() {
     if (!pipCloseArmed) return
     pipCloseArmed = false
+    Log.i(TAG, "PiP window closed")
     flutterEngine?.let { engine ->
       MethodChannel(engine.dartExecutor.binaryMessenger, PIP_CHANNEL).invokeMethod("onPipClosed", null)
     }
@@ -1234,6 +1251,20 @@ class PlezyActivity : FlutterActivity() {
       MethodChannel(engine.dartExecutor.binaryMessenger, PIP_CHANNEL).invokeMethod("onPipChanged", isInPictureInPictureMode)
       engine.plugins.get(ExoPlayerPlugin::class.java)?.let { plugin ->
         (plugin as? ExoPlayerPlugin)?.onPipModeChanged(isInPictureInPictureMode)
+      }
+    }
+    if (!isInPictureInPictureMode) {
+      if (!activityStarted) {
+        // Stopped before the exit arrived (onStop saw PiP still on): a close,
+        // unless the same step starts the activity (an expand while stopped,
+        // e.g. from the media notification). Decide after it.
+        Handler(Looper.getMainLooper()).post {
+          if (!activityStarted && !isInPictureInPictureMode) maybeNotifyPipClosed()
+        }
+      } else if (hasWindowFocus()) {
+        // Focused before the exit arrived: an expand (a dismissed window never
+        // has focus).
+        pipCloseArmed = false
       }
     }
   }

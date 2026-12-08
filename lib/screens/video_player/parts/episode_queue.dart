@@ -56,6 +56,9 @@ extension _VideoPlayerEpisodeQueueMethods on VideoPlayerScreenState {
         librarySectionID: _currentMetadata.libraryId,
         librarySectionTitle: _currentMetadata.libraryTitle,
       );
+      // Fork (#114): a remote command may have closed this player and queued
+      // its own list meanwhile; a late reply must not replace that queue.
+      if (!mounted) return;
 
       if (playQueue != null && playQueue.items != null && playQueue.items!.isNotEmpty) {
         await playbackState.setPlaybackFromPlayQueue(playQueue, showRatingKey);

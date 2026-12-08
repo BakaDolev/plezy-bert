@@ -602,8 +602,19 @@ class ExoPlayerCore(private val activity: Activity) :
       audioFocusManager = AudioFocusManager(
         context = activity,
         handler = handler,
-        onPause = { if (isInitialized) exoPlayer?.pause() },
-        onResume = { if (isInitialized) exoPlayer?.play() },
+        onPause = {
+          if (isInitialized) {
+            val wasPlaying = exoPlayer?.playWhenReady == true
+            // pause(), not the player's own: a load still in flight would
+            // otherwise restore play when it gets ready, mid-call.
+            pause()
+            // Fork (#110, #37): it stays paused until Play, so the screen
+            // treats this as a real pause.
+            if (wasPlaying) delegate?.onEvent("audio-focus-pause", null)
+          }
+        },
+        // Fork (#110, #37): stay paused when the sound comes back; Play resumes.
+        onResume = {},
         isPaused = { exoPlayer?.isPlaying != true },
         log = { emitLog("debug", "audio", it) }
       )

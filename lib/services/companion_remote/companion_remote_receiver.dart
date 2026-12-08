@@ -33,6 +33,7 @@ class CompanionRemoteReceiver {
   void Function(String? query)? onSearchAction;
   void Function(String serverId, String ratingKey, int? offset)? onPlayMediaAction;
   void Function(String serverId, String ratingKey)? onShuffleMediaAction;
+  void Function(String serverId, List<String> ratingKeys)? onPlayQueueAction;
   void Function(String serverId, String ratingKey, bool watched)? onSetWatchedAction;
   VoidCallback? onPlay;
   VoidCallback? onPause;
@@ -167,6 +168,20 @@ class CompanionRemoteReceiver {
           final shuffleRatingKey = command.data?['ratingKey'] as String?;
           if (shuffleServerId != null && shuffleRatingKey != null) {
             onShuffleMediaAction?.call(shuffleServerId, shuffleRatingKey);
+          }
+        }
+      case RemoteCommandType.playQueue:
+        {
+          // Checked, not cast: a wrong type must not throw out of the handler.
+          final rawServerId = command.data?['serverId'];
+          final queueServerId = rawServerId is String && rawServerId.trim().isNotEmpty ? rawServerId : null;
+          final ratingKeys = parsePlayQueueRatingKeys(command.data?['ratingKeys']);
+          if (queueServerId != null && ratingKeys != null) {
+            onPlayQueueAction?.call(queueServerId, ratingKeys);
+          } else {
+            appLogger.w(
+              'CompanionRemoteReceiver: playQueue needs a serverId and 1-$maxPlayQueueItems numeric ratingKeys',
+            );
           }
         }
       case RemoteCommandType.markWatched:
@@ -330,5 +345,31 @@ bool _isViewerInput(RemoteCommandType type) => switch (type) {
   RemoteCommandType.setSpeed ||
   RemoteCommandType.setSecondarySubtitleTrack ||
   RemoteCommandType.setZoom ||
-  RemoteCommandType.setFullscreen => true,
+  RemoteCommandType.setFullscreen ||
+  RemoteCommandType.playQueue => true,
 };
+
+/// Most items one `playQueue` may carry: the keys travel in one request URI.
+const maxPlayQueueItems = 500;
+
+/// The `playQueue` keys, or null when the list is missing, empty, too long or
+/// holds anything but a Plex ratingKey. Keys become part of a metadata URI, so
+/// only a positive whole number of up to 10 digits passes: a comma or slash
+/// would change which items are queued.
+List<String>? parsePlayQueueRatingKeys(Object? raw) {
+  if (raw is! List || raw.isEmpty || raw.length > maxPlayQueueItems) return null;
+  final keys = <String>[];
+  for (final entry in raw) {
+    final key = switch (entry) {
+      final int value when value > 0 && value <= _maxRatingKey => '$value',
+      final String value when _ratingKeyPattern.hasMatch(value) => value,
+      _ => null,
+    };
+    if (key == null) return null;
+    keys.add(key);
+  }
+  return keys;
+}
+
+final _ratingKeyPattern = RegExp(r'^[1-9][0-9]{0,9}$');
+const _maxRatingKey = 9999999999;

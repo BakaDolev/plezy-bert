@@ -22,7 +22,10 @@ class AudioFocusManager(
 
   private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
   private var audioFocusRequest: AudioFocusRequest? = null
-  private var hasAudioFocus: Boolean = false
+  @Volatile private var hasAudioFocus: Boolean = false
+
+  /** Whether this player holds audio focus now (a loss clears it, paused or not). */
+  val hasFocus: Boolean get() = hasAudioFocus
   var wasPlayingBeforeFocusLoss: Boolean = false
     private set
 

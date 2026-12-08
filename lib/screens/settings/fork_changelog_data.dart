@@ -26,6 +26,17 @@ const List<ChangelogSection> forkChangelog = [
     subtitle: 'What the voice-control fork adds on top of Plezy',
     entries: [
       ChangelogEntry(
+        date: '2026-12-08',
+        title: '2.1.1: play a list by voice, phone PiP and sound fixes',
+        changes: [
+          'For voice control: the remote can send a list of titles, and Plezy plays them one after another (two episodes, a movie and then an episode, or a whole lineup).',
+          'On phones, the picture-in-picture window no longer goes blank after you turn the screen off and on.',
+          'On phones, closing the picture-in-picture window while the video is still loading now pauses it too.',
+          'On Android, a video stays paused after a call or another app (TikTok, Reels) takes the sound, until you press Play. Music still picks up again by itself.',
+          'On Android, a call now pauses Plezy even if you pressed Play after another app had played sound.',
+        ],
+      ),
+      ChangelogEntry(
         date: '2026-11-13',
         title: '2.0.2: damaged files, the PC window, TV menus',
         changes: [

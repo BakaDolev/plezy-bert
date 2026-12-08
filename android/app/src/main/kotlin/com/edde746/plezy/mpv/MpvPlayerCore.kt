@@ -993,8 +993,8 @@ class MpvPlayerCore private constructor(
       publishedDisplayFpsOverride = null
 
       // Initialize audio focus handling. mpv has none built in, so both modes
-      // use the shared manager: pause on (transient) loss, auto-resume on
-      // regain when the loss interrupted active playback.
+      // use the shared manager: pause on (transient) loss; music auto-resumes on
+      // regain when the loss interrupted active playback, video stays paused.
       audioFocusManager = AudioFocusManager(
         context = context,
         handler = handler,
@@ -2452,13 +2452,16 @@ class MpvPlayerCore private constructor(
       PlayerDebugLog.d(TAG) { "Skipping audio-focus pause because playback is already desirably paused" }
       return
     }
-
     launchMpvWrite("audio focus pause") {
       try {
         publicPauseWriteMutex.withLock {
           if (!pausedForAudioFocusLoss || disposing) return@withLock
           writeProperty("pause", "yes")
           cachedPaused = true
+          // Fork (#110, #37): a video stays paused until Play (see
+          // resumeAfterAudioFocusGain), so the screen treats this as a real
+          // pause. Only once it is paused: a Play that got in first wins.
+          if (!audioOnly) delegate?.onEvent("audio-focus-pause", null)
         }
       } catch (error: CancellationException) {
         PlayerDebugLog.d(TAG) { "Canceled audio-focus pause" }
@@ -2469,6 +2472,13 @@ class MpvPlayerCore private constructor(
   }
 
   private fun resumeAfterAudioFocusGain(reason: String) {
+    // Fork (#110, #37): video stays paused when the sound comes back (a short-
+    // video app letting go between clips, a call ending, a reload re-requesting
+    // focus). Play resumes it and reclaims focus on the way. Music still resumes.
+    if (!audioOnly) {
+      PlayerDebugLog.d(TAG) { "Staying paused after $reason until Play" }
+      return
+    }
     val shouldResume = synchronized(publicPauseIntentLock) {
       if (!pausedForAudioFocusLoss) {
         false
@@ -2886,13 +2896,22 @@ class MpvPlayerCore private constructor(
     }
 
     if (paused == false && pauseIntent != null) {
+      // Also claim focus when it was lost while already paused (#37): another
+      // app's full claim drops this player from the focus stack, and playing
+      // without focus lets a later call talk over it.
       val shouldReclaimAudioFocus = synchronized(publicPauseIntentLock) {
-        publicPauseIntentGeneration == pauseIntent.generation && pausedForAudioFocusLoss
+        publicPauseIntentGeneration == pauseIntent.generation &&
+          (pausedForAudioFocusLoss || audioFocusManager?.hasFocus == false)
       }
       if (shouldReclaimAudioFocus) {
         val focusGranted = audioFocusManager?.requestAudioFocus() == true
         if (!focusGranted) {
           Log.w(TAG, "Audio focus request denied; keeping public resume pending")
+          synchronized(publicPauseIntentLock) {
+            if (publicPauseIntentGeneration == pauseIntent.generation) pausedForAudioFocusLoss = true
+          }
+          // Fork (#110, #37): Play during a call; the video stays paused.
+          if (!audioOnly) delegate?.onEvent("audio-focus-pause", null)
           completePublicResumeNoOp(onComplete)
           return
         }
