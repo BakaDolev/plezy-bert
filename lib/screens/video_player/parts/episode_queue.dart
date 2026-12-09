@@ -85,6 +85,10 @@ extension _VideoPlayerEpisodeQueueMethods on VideoPlayerScreenState {
     if (!mounted || widget.isLive) return;
 
     final targetMetadata = metadata ?? _currentMetadata;
+    // Fork (#118): a load that started before a queue edit read the old queue;
+    // and edits answer `busy` while one runs.
+    final queueEditEpoch = _queueEdit.epoch;
+    _queueEdit.adjacencyLoadStarted();
     try {
       final adjacentEpisodes = _offlineLibraryMode
           ? _loadAdjacentEpisodesOffline(targetMetadata)
@@ -96,10 +100,12 @@ extension _VideoPlayerEpisodeQueueMethods on VideoPlayerScreenState {
               // carries the Plex numeric part id; MediaPart.id is its string form.
               playedPartId: _currentMediaInfo?.partId?.toString(),
             );
-      _commitAdjacentEpisodes(targetMetadata, adjacentEpisodes, attempt);
+      _commitAdjacentEpisodes(targetMetadata, adjacentEpisodes, attempt, queueEditEpoch: queueEditEpoch);
     } catch (e, st) {
       appLogger.w('Could not load adjacent episodes', error: e, stackTrace: st);
-      _commitAdjacentEpisodes(targetMetadata, const AdjacentEpisodes.failed(), attempt);
+      _commitAdjacentEpisodes(targetMetadata, const AdjacentEpisodes.failed(), attempt, queueEditEpoch: queueEditEpoch);
+    } finally {
+      _queueEdit.adjacencyLoadEnded(); // Fork (#118)
     }
   }
 
@@ -142,10 +148,16 @@ extension _VideoPlayerEpisodeQueueMethods on VideoPlayerScreenState {
     }
   }
 
-  void _commitAdjacentEpisodes(MediaItem targetMetadata, AdjacentEpisodes adjacentEpisodes, _PlaybackAttempt? attempt) {
+  void _commitAdjacentEpisodes(
+    MediaItem targetMetadata,
+    AdjacentEpisodes adjacentEpisodes,
+    _PlaybackAttempt? attempt, {
+    int? queueEditEpoch,
+  }) {
     if (!mounted || _currentMetadata.globalKey != targetMetadata.globalKey || (attempt != null && !attempt.isCurrent)) {
       return;
     }
+    if (queueEditEpoch != null && queueEditEpoch != _queueEdit.epoch) return;
     _setPlayerState(() {
       _episode.next = adjacentEpisodes.next;
       _episode.previous = adjacentEpisodes.previous;

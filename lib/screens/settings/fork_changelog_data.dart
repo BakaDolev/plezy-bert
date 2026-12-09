@@ -27,6 +27,15 @@ const List<ChangelogSection> forkChangelog = [
     entries: [
       ChangelogEntry(
         date: '2026-12-08',
+        title: '2.2.0: change the queue while it plays',
+        changes: [
+          'For voice control: the remote can add titles to the end of what is playing or as the next one up, take one out, move one, and read the list back. What is on keeps playing, with no restart and no jump.',
+          'In the player, the Queue panel has a menu on each upcoming item: Play next, Move up, Move down and Remove.',
+          'A movie playing on its own gets a queue the first time something is added after it.',
+        ],
+      ),
+      ChangelogEntry(
+        date: '2026-12-08',
         title: '2.1.1: play a list by voice, phone PiP and sound fixes',
         changes: [
           'For voice control: the remote can send a list of titles, and Plezy plays them one after another (two episodes, a movie and then an episode, or a whole lineup).',

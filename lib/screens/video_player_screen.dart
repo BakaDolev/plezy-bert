@@ -2,6 +2,9 @@ import 'dart:async';
 import '../services/playback_launch_observer.dart';
 import '../models/companion_remote/remote_command.dart';
 import '../services/companion_remote/companion_remote_receiver.dart';
+import '../services/companion_remote/play_queue_editor.dart';
+import '../models/plex/play_queue_response.dart';
+import '../utils/serial_future_queue.dart';
 import '../utils/track_language_match.dart';
 import '../utils/track_payload.dart';
 import '../widgets/video_controls/playback_extras_loader.dart';
@@ -161,6 +164,7 @@ part 'video_player/parts/playback_prompts.dart';
 part 'video_player/parts/playback_reload.dart';
 part 'video_player/parts/playback_services.dart';
 part 'video_player/parts/playback_start.dart';
+part 'video_player/parts/queue_edit.dart';
 part 'video_player/parts/seeking.dart';
 part 'video_player/parts/build.dart';
 part 'video_player/parts/watch_together.dart';
@@ -750,6 +754,10 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   MediaItem get _currentMetadata => _currentItem.value;
   set _currentMetadata(MediaItem value) => _currentItem.value = value;
   final EpisodeSessionState _episode = EpisodeSessionState();
+
+  /// Fork (#118): remote queue edits, and the lock they share with item
+  /// navigation. See parts/queue_edit.dart.
+  final _QueueEditSession _queueEdit = _QueueEditSession();
 
   // In-flight media-source transition. At most one can run at a time: reloads
   // and channel switches are mutually exclusive.
@@ -1808,6 +1816,11 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     Player? attemptPlayer;
     var committed = false;
     String? failureMessage;
+    // Fork (#118): queue edits answer `busy` until this start's queue setup
+    // and the next/previous load after it finish; a start that ends before
+    // them ends it here.
+    final queueEditStartup = _queueEdit.beginStartup();
+    var queueEditStartupHandedOff = false;
     try {
       if (!_isPlayerInitializationCurrent(generation)) return;
       setState(() {
@@ -2337,10 +2350,16 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
       // is off the critical path; the user can't hit next/previous buttons
       // until after first frame anyway.
       unawaited(
-        _ensurePlayQueue().whenComplete(() {
-          if (_ownsPlayerInitializationAttempt(generation, currentPlayer)) _loadAdjacentEpisodes();
-        }),
+        // Fork (#118): queue edits answer `busy` until the queue is set up
+        // and next/previous are loaded.
+        _queueEdit
+            .trackQueueSetup(_ensurePlayQueue())
+            .whenComplete(() async {
+              if (_ownsPlayerInitializationAttempt(generation, currentPlayer)) await _loadAdjacentEpisodes();
+            })
+            .whenComplete(() => _queueEdit.endStartup(queueEditStartup)),
       );
+      queueEditStartupHandedOff = true; // Fork (#118)
       initPhase = 'initializing playback services';
       await _initializeServices();
       if (!_ownsPlayerInitializationAttempt(generation, currentPlayer)) return;
@@ -2352,6 +2371,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
       }
       appLogger.e('Failed to initialize player during $initPhase', error: e, stackTrace: st);
     } finally {
+      if (!queueEditStartupHandedOff) _queueEdit.endStartup(queueEditStartup); // Fork (#118)
       final failedAttempt = attemptPlayer;
       if (!committed && failedAttempt != null) {
         await _disposePlayerInitializationAttempt(failedAttempt);
@@ -2899,7 +2919,10 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// Navigate to a specific queue item (called from QueueSheet)
   Future<void> navigateToQueueItem(MediaItem metadata) async {
     if (!_canNavigateMediaItems()) return;
-    await _navigateToEpisode(metadata);
+    // Fork (#118): wait out a queue edit; the entry may be gone after it.
+    final target = await _queueEntryAfterEdit(metadata);
+    if (target == null || !_canNavigateMediaItems()) return;
+    await _queueEdit.navigate(() => _navigateToEpisode(target));
   }
 
   void _setPlayerState(VoidCallback fn) => setStateIfMounted(fn);

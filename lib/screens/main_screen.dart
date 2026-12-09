@@ -60,6 +60,7 @@ import '../services/settings_service.dart';
 import '../providers/offline_mode_provider.dart';
 import '../services/companion_remote/companion_remote_host_controller.dart';
 import '../services/companion_remote/companion_remote_receiver.dart';
+import '../services/companion_remote/play_queue_editor.dart';
 import '../services/companion_remote/remote_profile_switch.dart';
 import '../models/companion_remote/remote_command.dart';
 import '../services/fullscreen_state_manager.dart';
@@ -1034,8 +1035,16 @@ class _MainScreenState extends State<MainScreen>
         reply: (result) => companionRemote.sendCommand(RemoteCommandType.switchProfileResult, data: result),
       ),
     );
+    // Fork (#118): the open player answers queueEdit; with none open there is
+    // no queue, unless a remote launch is about to open one.
+    receiver.sendQueueState = (data) => companionRemote.sendCommand(RemoteCommandType.queueState, data: data);
+    receiver.queueEditFallback = (request, reply) =>
+        reply(queueEditResultWithoutPlayer(remoteLaunchInFlight: _remoteLaunchesInFlight > 0));
+    receiver.queueEditBusy = () => _remoteLaunchesRetiringPlayer > 0;
     receiver.onPlayMediaAction = (serverId, ratingKey, offset) async {
       final launch = ++_remoteLaunchGeneration;
+      _remoteLaunchesInFlight++;
+      final playerRetired = _holdQueueEditsUntilPlayerRetired(); // Fork (#118)
       try {
         final multiServer = context.read<MultiServerProvider>();
         final client = multiServer.getClientForServer(ServerId(serverId));
@@ -1049,21 +1058,29 @@ class _MainScreenState extends State<MainScreen>
         // watch state like the in-app Play button.
         final item = (offset != null && offset > 0) ? metadata.copyWith(viewOffsetMs: offset) : metadata;
         await _retireActivePlayerForRemote('playMedia');
+        playerRetired();
         if (!mounted || launch != _remoteLaunchGeneration) return;
+        // Counted until the player it opens closes (the future's end).
+        _remoteLaunchesInFlight++;
         unawaited(
           navigateToVideoPlayer(
             context,
             metadata: item,
             resolveWatchState: offset == null || offset <= 0,
             isLaunchCurrent: () => launch == _remoteLaunchGeneration,
-          ),
+          ).whenComplete(() => _remoteLaunchesInFlight--),
         );
       } catch (e) {
         appLogger.e('Companion remote playMedia: failed to start playback', error: e);
+      } finally {
+        _remoteLaunchesInFlight--;
+        playerRetired();
       }
     };
     receiver.onShuffleMediaAction = (serverId, ratingKey) async {
       final launch = ++_remoteLaunchGeneration;
+      _remoteLaunchesInFlight++;
+      final playerRetired = _holdQueueEditsUntilPlayerRetired(); // Fork (#118)
       try {
         final multiServer = context.read<MultiServerProvider>();
         final client = multiServer.getClientForServer(ServerId(serverId));
@@ -1074,14 +1091,20 @@ class _MainScreenState extends State<MainScreen>
         final metadata = await client.fetchItem(ratingKey);
         if (metadata == null || !mounted || launch != _remoteLaunchGeneration) return;
         await _retireActivePlayerForRemote('shuffleMedia');
+        playerRetired();
         if (!mounted || launch != _remoteLaunchGeneration) return;
         await MediaListPlaybackLauncher.forItem(context, metadata).launchShuffledShow(metadata: metadata);
       } catch (e) {
         appLogger.e('Companion remote shuffleMedia: failed', error: e);
+      } finally {
+        _remoteLaunchesInFlight--;
+        playerRetired();
       }
     };
     receiver.onPlayQueueAction = (serverId, ratingKeys) async {
       final launch = ++_remoteLaunchGeneration;
+      _remoteLaunchesInFlight++;
+      final playerRetired = _holdQueueEditsUntilPlayerRetired(); // Fork (#118)
       try {
         final client = context.read<MultiServerProvider>().getPlexClientForServer(ServerId(serverId));
         if (client == null) {
@@ -1099,6 +1122,7 @@ class _MainScreenState extends State<MainScreen>
               beforeLaunch: () async {
                 if (launch != _remoteLaunchGeneration) return false;
                 await _retireActivePlayerForRemote('playQueue');
+                playerRetired();
                 return mounted && launch == _remoteLaunchGeneration;
               },
               isLaunchCurrent: () => mounted && launch == _remoteLaunchGeneration,
@@ -1110,6 +1134,9 @@ class _MainScreenState extends State<MainScreen>
         }
       } catch (e) {
         appLogger.e('Companion remote playQueue: failed', error: e);
+      } finally {
+        _remoteLaunchesInFlight--;
+        playerRetired();
       }
     };
     receiver.onSetWatchedAction = (serverId, ratingKey, watched) async {
@@ -1132,6 +1159,30 @@ class _MainScreenState extends State<MainScreen>
   /// Bumped by every remote command that starts playback, so a launch still
   /// in flight can tell that a newer command took over.
   int _remoteLaunchGeneration = 0;
+
+  /// Fork (#118): remote launches from the command until the player they open
+  /// closes (a launcher's future ends when its player route pops). While one
+  /// runs, a queue edit with no player to take it is told `busy`, not
+  /// `noQueue`.
+  int _remoteLaunchesInFlight = 0;
+
+  /// Fork (#118): remote launches from the command until the open player they
+  /// replace has been retired (or the launch ends first). Meanwhile that
+  /// player's queue is about to go, so the receiver answers its edits `busy`.
+  /// Unlike [_remoteLaunchesInFlight], this ends before the new player opens.
+  int _remoteLaunchesRetiringPlayer = 0;
+
+  /// Counts one launch in [_remoteLaunchesRetiringPlayer]; the returned
+  /// callback ends it, once, whichever call comes first.
+  VoidCallback _holdQueueEditsUntilPlayerRetired() {
+    _remoteLaunchesRetiringPlayer++;
+    var held = true;
+    return () {
+      if (!held) return;
+      held = false;
+      _remoteLaunchesRetiringPlayer--;
+    };
+  }
 
   /// Close the open player, if any, before a remote starts a different title.
   ///
@@ -1224,6 +1275,9 @@ class _MainScreenState extends State<MainScreen>
         receiver.onShuffleMediaAction = null;
         receiver.onPlayQueueAction = null;
         receiver.onSetWatchedAction = null;
+        receiver.queueEditFallback = null;
+        receiver.queueEditBusy = null;
+        receiver.sendQueueState = null;
         receiver.navigationOwner = null;
       }
     }

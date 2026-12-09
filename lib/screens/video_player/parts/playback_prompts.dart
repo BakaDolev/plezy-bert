@@ -19,6 +19,30 @@ extension _VideoPlayerPlaybackPromptMethods on VideoPlayerScreenState {
       _logVideoCompleted('resolvingAdjacency');
       return;
     }
+    // Fork (#118): a queue edit in flight is about to change what comes
+    // next. Decide once it has landed, re-checking everything above.
+    if (_queueEdit.editing) {
+      _logVideoCompleted('queueEdit');
+      final waitingPlayer = player;
+      final waitingItem = _currentMetadata.globalKey;
+      final waitingPosition = waitingPlayer?.state.position;
+      await _queueEdit.waitForIdle();
+      // A navigation that waited for the same edit is already moving on.
+      if (!mounted || _episode.isLoadingNext || _episode.isLoadingPrevious || _queueEdit.navigating) return;
+      // The end is stale when another item or player took over, or the
+      // viewer went back out of the end region while the edit ran.
+      final position = player?.state.position;
+      final wentBack =
+          waitingPosition != null &&
+          position != null &&
+          position.inMilliseconds < waitingPosition.inMilliseconds - _episode.completionLatch.rearmWindowMs;
+      if (!identical(player, waitingPlayer) || _currentMetadata.globalKey != waitingItem || wentBack) {
+        _logVideoCompleted('queueEdit stale');
+        return;
+      }
+      _onVideoCompleted(completed, skipAutoPlayCountdown: skipAutoPlayCountdown);
+      return;
+    }
 
     // mpv does not flip the `pause` property on EOF, so _onPlayingStateChanged
     // never fires false.  Normalize all playback-dependent state.

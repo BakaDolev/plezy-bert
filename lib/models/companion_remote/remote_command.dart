@@ -74,6 +74,10 @@ enum RemoteCommandType {
   switchProfileResult,
   // Fork: play an ordered list of items as one queue (57). COMPANION_PROTOCOL.md §4d.
   playQueue,
+  // Fork (#118): read or edit the playing queue (58); every request gets one
+  // queueState (59) back. COMPANION_PROTOCOL.md §4e.
+  queueEdit,
+  queueState,
 }
 
 class _RemoteCommandTypeConverter extends IndexedEnumConverter<RemoteCommandType> {

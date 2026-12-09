@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plezy/models/companion_remote/remote_command.dart';
 import 'package:plezy/services/companion_remote/companion_remote_receiver.dart';
+import 'package:plezy/services/companion_remote/play_queue_editor.dart';
 import 'package:plezy/widgets/video_controls/player_chrome_controller.dart';
 import 'package:plezy/widgets/video_controls/video_controls.dart';
 
@@ -276,6 +277,8 @@ void main() {
       RemoteCommandType.switchProfile: 55,
       RemoteCommandType.switchProfileResult: 56,
       RemoteCommandType.playQueue: 57,
+      RemoteCommandType.queueEdit: 58,
+      RemoteCommandType.queueState: 59,
     };
     expected.forEach((type, index) => expect(type.index, index, reason: type.name));
   });
@@ -527,6 +530,210 @@ void main() {
       receiver.onCommandHandled = null;
       receiver.handleCommand(const RemoteCommand(type: RemoteCommandType.seekTo, data: {'positionMs': 2000}), null);
       expect(handled, 1);
+    });
+  });
+
+  group('queueEdit (#118)', () {
+    final receiver = CompanionRemoteReceiver.instance;
+    late List<Map<String, dynamic>> sent;
+
+    setUp(() {
+      sent = [];
+      receiver.sendQueueState = sent.add;
+    });
+
+    tearDown(() {
+      receiver.onQueueEdit = null;
+      receiver.queueEditFallback = null;
+      receiver.queueEditBusy = null;
+      receiver.sendQueueState = null;
+      receiver.onCommandHandled = null;
+    });
+
+    void send(Map<String, dynamic>? data) =>
+        receiver.handleCommand(RemoteCommand(type: RemoteCommandType.queueEdit, data: data), null);
+
+    QueueEditRequest? parse(Map<String, dynamic> data) => parseQueueEditRequest(data).request;
+
+    test('parses each op', () {
+      final getRequest = parse({'op': 'get', 'requestId': 'r1'})!;
+      expect(getRequest.op, QueueEditOp.get);
+      expect(getRequest.requestId, 'r1');
+
+      final add = parse({
+        'op': 'add',
+        'serverId': 'machine-1',
+        'ratingKeys': ['11', 22],
+        'position': 'end',
+      })!;
+      expect(add.op, QueueEditOp.add);
+      expect(add.serverId, 'machine-1');
+      expect(add.ratingKeys, ['11', '22']);
+      expect(add.position, QueueEditPosition.end);
+
+      final remove = parse({'op': 'remove', 'item': 1002, 'ratingKey': '22'})!;
+      expect(remove.op, QueueEditOp.remove);
+      expect(remove.item, 1002);
+      expect(remove.ratingKey, '22');
+
+      final move = parse({'op': 'move', 'item': 1003, 'after': 1001})!;
+      expect(move.op, QueueEditOp.move);
+      expect(move.item, 1003);
+      expect(move.after, 1001);
+      expect(move.ratingKey, isNull);
+    });
+
+    test('rejects anything off', () {
+      const add = {
+        'op': 'add',
+        'serverId': 'machine-1',
+        'ratingKeys': ['11'],
+        'position': 'next',
+      };
+      expect(parse(add), isNotNull, reason: 'the base request is valid');
+      for (final bad in <Map<String, dynamic>>[
+        {},
+        {'op': 'clear'},
+        {'op': 1},
+        {'op': 'get', 'requestId': 7},
+        {'op': 'get', 'requestId': 'x' * (maxQueueEditRequestIdLength + 1)},
+        {...add, 'serverId': null},
+        {...add, 'serverId': '  '},
+        {...add, 'serverId': 5},
+        {...add, 'position': null},
+        {...add, 'position': 'first'},
+        {...add, 'ratingKeys': null},
+        {...add, 'ratingKeys': <String>[]},
+        {...add, 'ratingKeys': '11'},
+        {
+          ...add,
+          'ratingKeys': ['11/children'],
+        },
+        {
+          ...add,
+          'ratingKeys': ['0'],
+        },
+        {...add, 'ratingKeys': List.filled(maxQueueEditKeys + 1, '11')},
+        {'op': 'remove'},
+        {'op': 'remove', 'item': '1002'},
+        {'op': 'remove', 'item': 0},
+        {'op': 'remove', 'item': -4},
+        {'op': 'remove', 'item': 10.5},
+        {'op': 'remove', 'item': 1002, 'ratingKey': '22/children'},
+        {'op': 'move', 'item': 1002},
+        {'op': 'move', 'item': 1002, 'after': '1001'},
+        {'op': 'move', 'after': 1001},
+        {'op': 'move', 'item': 1002, 'after': 1001, 'ratingKey': ''},
+      ]) {
+        expect(parse(bad), isNull, reason: '$bad');
+      }
+      expect(parseQueueEditRequest(null).request, isNull);
+      expect(parseQueueEditRequest('get').request, isNull);
+      expect(parse({...add, 'ratingKeys': List.filled(maxQueueEditKeys, '11')}), isNotNull);
+      expect(parse({'op': 'get', 'requestId': 'x' * maxQueueEditRequestIdLength}), isNotNull);
+    });
+
+    test('a bad request is answered invalid, echoing what it can', () {
+      var handled = 0;
+      receiver.onQueueEdit = (_, _) => handled++;
+
+      send({'op': 'remove', 'requestId': 'r9'});
+      send({'op': 'shuffle', 'requestId': 'r10'});
+      send(null);
+
+      expect(handled, 0);
+      expect(sent, [
+        {'requestId': 'r9', 'op': 'remove', 'result': 'invalid'},
+        {'requestId': 'r10', 'result': 'invalid'},
+        {'result': 'invalid'},
+      ]);
+    });
+
+    test('a numeric requestId is refused but echoed as a string (red team R2)', () {
+      var handled = 0;
+      receiver.onQueueEdit = (_, _) => handled++;
+
+      send({'op': 'get', 'requestId': 7});
+
+      expect(handled, 0);
+      expect(sent, [
+        {'requestId': '7', 'op': 'get', 'result': 'invalid'},
+      ]);
+    });
+
+    test('while a remote launch replaces the open player, its edits are answered busy (red team R1)', () {
+      var launching = true;
+      final seen = <String>[];
+      receiver.queueEditBusy = () => launching;
+      receiver.onQueueEdit = (request, reply) {
+        seen.add(request.requestId!);
+        reply(QueueEditResult.ok, {'playQueueId': 111});
+      };
+
+      send({
+        'op': 'add',
+        'requestId': 'r1',
+        'serverId': 's',
+        'ratingKeys': ['42'],
+        'position': 'end',
+      });
+      send({'op': 'get', 'requestId': 'g1'});
+      send({'op': 'shuffle', 'requestId': 'r2'});
+      launching = false;
+      send({'op': 'get', 'requestId': 'r3'});
+
+      expect(seen, ['r3'], reason: 'the outgoing player never takes an edit');
+      expect(sent, [
+        {'requestId': 'r1', 'op': 'add', 'result': 'busy'},
+        {'requestId': 'g1', 'op': 'get', 'result': 'busy'},
+        {'requestId': 'r2', 'result': 'invalid'},
+        {'requestId': 'r3', 'op': 'get', 'result': 'ok', 'playQueueId': 111},
+      ]);
+    });
+
+    test('the open player handles it; without one, MainScreen answers; with neither, noQueue', () {
+      final seen = <String>[];
+      receiver.queueEditFallback = (request, reply) {
+        seen.add('fallback:${request.requestId}');
+        reply(queueEditResultWithoutPlayer(remoteLaunchInFlight: false));
+      };
+      receiver.onQueueEdit = (request, reply) {
+        seen.add('player:${request.requestId}');
+        reply(QueueEditResult.ok, {'total': 3});
+      };
+
+      send({'op': 'get', 'requestId': 'a'});
+      receiver.onQueueEdit = null;
+      send({'op': 'get', 'requestId': 'b'});
+      receiver.queueEditFallback = null;
+      send({'op': 'get', 'requestId': 'c'});
+
+      expect(seen, ['player:a', 'fallback:b']);
+      expect(sent, [
+        {'requestId': 'a', 'op': 'get', 'result': 'ok', 'total': 3},
+        {'requestId': 'b', 'op': 'get', 'result': 'noQueue'},
+        {'requestId': 'c', 'op': 'get', 'result': 'noQueue'},
+      ]);
+    });
+
+    test('a handler that throws still answers, once', () {
+      receiver.onQueueEdit = (_, _) => throw StateError('boom');
+      send({'op': 'get', 'requestId': 'x'});
+      expect(sent, [
+        {'requestId': 'x', 'op': 'get', 'result': 'failed'},
+      ]);
+    });
+
+    test('neither queueEdit nor queueState sends the automatic state frame', () {
+      var handled = 0;
+      receiver.onCommandHandled = () => handled++;
+      receiver.onQueueEdit = (_, reply) => reply(QueueEditResult.ok);
+
+      send({'op': 'get'});
+      receiver.handleCommand(const RemoteCommand(type: RemoteCommandType.queueState, data: {'result': 'ok'}), null);
+
+      expect(handled, 0);
+      expect(sent, hasLength(1));
     });
   });
 }

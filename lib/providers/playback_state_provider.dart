@@ -3,6 +3,7 @@ import '../media/media_item.dart';
 import '../media/play_queue.dart';
 import '../models/plex/play_queue_response.dart';
 import '../mixins/disposable_change_notifier_mixin.dart';
+import '../services/companion_remote/play_queue_editor.dart' show QueueEditHandler;
 
 /// Fetches a window of items from a server-side play queue. Provider calls
 /// this when the currently loaded window doesn't contain the next item it
@@ -42,6 +43,19 @@ class QueueNavigationResult {
   final MediaItem? item;
 }
 
+/// Fork (#118): how a server queue came to be, which decides where an item
+/// added "to the end" goes while it plays.
+enum PlayQueueOrigin {
+  /// A list someone chose: a remote's list, a playlist, a collection, a
+  /// folder. Its end is the real end.
+  explicit,
+
+  /// Built around what plays: a show's episode queue, a shuffled show or
+  /// library. Its end can be hundreds of items away, so "the end" means after
+  /// the items added by hand.
+  automatic,
+}
+
 /// Result of trying to locate the current queue index.
 class _IndexLookupResult {
   final int? index;
@@ -75,6 +89,18 @@ class PlaybackStateProvider with ChangeNotifier, DisposableChangeNotifierMixin {
 
   // Client reference for loading more items
   PlayQueueWindowFetcher? _windowFetcher;
+
+  // Fork (#118): queue editing. The newest server version seen, so an older
+  // window cannot undo an edit; how the queue came to be; and the entries
+  // added by hand, in the order they were added.
+  int? _playQueueVersion;
+  PlayQueueOrigin _playQueueOrigin = PlayQueueOrigin.automatic;
+  List<int> _handAddedItemIds = const [];
+
+  /// Fork (#118): the open player's queue edit, for the Queue panel's row
+  /// menus; null while no player takes edits. Set by the player, not queue
+  /// state: setting it does not notify.
+  QueueEditHandler? queueEditHandler;
 
   /// Returns the queue id for [item] within the current queue. For Plex
   /// items this is the server's `playQueueItemID`; for client-side queues
@@ -124,6 +150,15 @@ class PlaybackStateProvider with ChangeNotifier, DisposableChangeNotifierMixin {
 
   int? get currentPlayQueueItemID => _currentPlayQueueItemID;
 
+  /// Fork (#118): the queue's full length on the server, and the newest
+  /// server version seen for it (null for a client-side queue).
+  int get playQueueTotalCount => _playQueueTotalCount;
+  int? get playQueueVersion => _playQueueVersion;
+  PlayQueueOrigin get playQueueOrigin => _playQueueOrigin;
+
+  /// Fork (#118): server entries added by hand while this queue played.
+  List<int> get handAddedPlayQueueItemIds => List.unmodifiable(_handAddedItemIds);
+
   /// The queue item the cursor currently points at, or null when no queue
   /// is active or the cursor is outside the loaded window.
   MediaItem? get currentQueueItem => _currentPlayQueueItemID == null ? null : _findLoadedItem(_currentPlayQueueItemID!);
@@ -142,13 +177,21 @@ class PlaybackStateProvider with ChangeNotifier, DisposableChangeNotifierMixin {
     final id = playQueueItemIdFor(metadata);
     if (id == null || id == _currentPlayQueueItemID) return;
     _currentPlayQueueItemID = id;
+    _forgetHandAddedPlayed(); // Fork (#118)
     safeNotifyListeners();
   }
 
   /// Initialize playback from a play queue
   /// Call this after creating a play queue via the API
-  Future<void> setPlaybackFromPlayQueue(PlayQueueResponse playQueue, String? contextKey) async {
+  Future<void> setPlaybackFromPlayQueue(
+    PlayQueueResponse playQueue,
+    String? contextKey, {
+    PlayQueueOrigin origin = PlayQueueOrigin.automatic,
+  }) async {
     _playQueueId = playQueue.playQueueID;
+    _playQueueVersion = playQueue.playQueueVersion;
+    _playQueueOrigin = origin;
+    _handAddedItemIds = const [];
     // Use size or items length as fallback if totalCount is null
     _playQueueTotalCount = playQueue.playQueueTotalCount ?? playQueue.size ?? (playQueue.items?.length ?? 0);
     _playQueueShuffled = playQueue.playQueueShuffled;
@@ -177,6 +220,9 @@ class PlaybackStateProvider with ChangeNotifier, DisposableChangeNotifierMixin {
   /// resolve adjacent items through [EpisodeNavigationService] instead.
   void setPlaybackFromLocalQueue(LocalPlayQueue queue, {String? contextKey}) {
     _playQueueId = -1; // sentinel for "client-side queue"
+    _playQueueVersion = null;
+    _playQueueOrigin = PlayQueueOrigin.automatic;
+    _handAddedItemIds = const [];
     _playQueueTotalCount = queue.items.length;
     _playQueueShuffled = queue.shuffled;
     _loadedItems = List.of(queue.items);
@@ -204,15 +250,106 @@ class PlaybackStateProvider with ChangeNotifier, DisposableChangeNotifierMixin {
       if (isDisposed || _playQueueId != queueId) return false;
       final items = response?.items;
       if (response == null || items == null || items.isEmpty) return false;
+      // Fork (#118): a window read before a queue edit can land after the
+      // edit's own refresh; an older version must not undo the edit. Nor may
+      // a window that lost the playing entry replace one that has it.
+      final version = response.playQueueVersion;
+      final newestVersion = _playQueueVersion;
+      if (version != null && newestVersion != null && version < newestVersion) return false;
+      final currentId = _currentPlayQueueItemID;
+      if (currentId != null && !items.any((item) => item is PlexMediaItem && item.playQueueItemId == currentId)) {
+        return false;
+      }
+      if (version != null && (newestVersion == null || version > newestVersion)) _playQueueVersion = version;
 
       _loadedItems = items;
       _playQueueTotalCount = response.playQueueTotalCount ?? response.size ?? items.length;
       _playQueueShuffled = response.playQueueShuffled;
+      _forgetHandAddedPlayed(); // Fork (#118)
       safeNotifyListeners();
       return _findLoadedIndex(centerPlayQueueItemID) != -1;
     } catch (_) {
       return false;
     }
+  }
+
+  /// Fork (#118): re-read the server window around Plezy's own playing entry,
+  /// after the queue was edited. Never around the server's selected entry:
+  /// Plezy's playback does not move it. Returns whether a window holding the
+  /// playing entry was published.
+  Future<bool> refreshPlayQueueWindow() async {
+    final currentId = _currentPlayQueueItemID;
+    final queueId = _playQueueId;
+    if (currentId == null || queueId == null || queueId <= 0 || _windowFetcher == null) return false;
+    return _loadServerWindow(currentId);
+  }
+
+  /// Fork (#118): remember entries added by hand to the queue [playQueueId].
+  /// Ignored when that queue is no longer the active one.
+  void recordHandAddedItems(int playQueueId, Iterable<int> itemIds) {
+    if (_playQueueId != playQueueId) return;
+    _handAddedItemIds = [..._handAddedItemIds, ...itemIds];
+  }
+
+  /// Fork (#118): forget entries removed from the queue [playQueueId].
+  void forgetPlayQueueItems(int playQueueId, Iterable<int> itemIds) {
+    if (_playQueueId != playQueueId) return;
+    final removed = itemIds.toSet();
+    _handAddedItemIds = [
+      for (final id in _handAddedItemIds)
+        if (!removed.contains(id)) id,
+    ];
+  }
+
+  /// Fork (#118): an entry added by hand that is playing or has played can
+  /// never be ahead again, so "the end" of an automatic queue stops looking
+  /// for it. Run whenever the playing entry or the loaded window changes.
+  void _forgetHandAddedPlayed() {
+    if (_handAddedItemIds.isEmpty) return;
+    final currentId = _currentPlayQueueItemID;
+    final currentIndex = currentId == null ? -1 : _findLoadedIndex(currentId);
+    if (currentIndex == -1) return;
+    final played = <int>{
+      for (final item in _loadedItems.take(currentIndex + 1))
+        if (item is PlexMediaItem && item.playQueueItemId != null) item.playQueueItemId!,
+    };
+    _handAddedItemIds = [
+      for (final id in _handAddedItemIds)
+        if (!played.contains(id)) id,
+    ];
+  }
+
+  /// Fork (#118): an edit the server took on the queue [playQueueId] that
+  /// could not be read back: drop the [removed] entries from the loaded
+  /// window, put a [moved] entry after its new neighbour, and count [added]
+  /// entries in the total, so next/previous and the end of the queue follow
+  /// the edit until a read succeeds. Added entries are not shown: their
+  /// place is only known to the server.
+  void applyUnconfirmedQueueEdit(
+    int playQueueId, {
+    Iterable<int> removed = const [],
+    int added = 0,
+    ({int item, int after})? moved,
+  }) {
+    if (_playQueueId != playQueueId || !_isQueueMode) return;
+    final removedIds = removed.toSet();
+    final items = [
+      for (final item in _loadedItems)
+        if (!(item is PlexMediaItem && removedIds.contains(item.playQueueItemId))) item,
+    ];
+    final removedCount = _loadedItems.length - items.length;
+    if (moved != null) {
+      bool isEntry(MediaItem item, int id) => item is PlexMediaItem && item.playQueueItemId == id;
+      final from = items.indexWhere((item) => isEntry(item, moved.item));
+      if (from != -1 && items.indexWhere((item) => isEntry(item, moved.after)) != -1) {
+        final entry = items.removeAt(from);
+        items.insert(items.indexWhere((item) => isEntry(item, moved.after)) + 1, entry);
+      }
+    }
+    _loadedItems = items;
+    final total = _playQueueTotalCount + added - removedCount;
+    _playQueueTotalCount = total < items.length ? items.length : total;
+    safeNotifyListeners();
   }
 
   /// Load a missing queue item without refetching an item already resident.
@@ -412,6 +549,9 @@ class PlaybackStateProvider with ChangeNotifier, DisposableChangeNotifierMixin {
   /// Clears the playback queue and exits queue mode
   void clearShuffle() {
     _playQueueId = null;
+    _playQueueVersion = null;
+    _playQueueOrigin = PlayQueueOrigin.automatic;
+    _handAddedItemIds = const [];
     _playQueueTotalCount = 0;
     _playQueueShuffled = false;
     _currentPlayQueueItemID = null;

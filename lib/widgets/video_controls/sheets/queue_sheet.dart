@@ -18,6 +18,7 @@ import '../../../widgets/overlay_sheet.dart';
 import '../../../widgets/settings_builder.dart';
 import '../widgets/media_selector_thumbnail.dart';
 import 'base_video_control_sheet.dart';
+import 'queue_edit_menu.dart';
 import '../../optimized_media_image.dart';
 
 const _kThumbWidth = 60.0;
@@ -33,8 +34,24 @@ class QueueSheet extends StatefulWidget {
   State<QueueSheet> createState() => _QueueSheetState();
 }
 
-class _QueueSheetState extends State<QueueSheet> {
+// Fork (#118): QueuePanelEditing adds the hand edits (queue_edit_menu.dart).
+class _QueueSheetState extends State<QueueSheet> with QueuePanelEditing<QueueSheet> {
   final _initialScroll = InitialItemScrollController();
+
+  /// Fork (#118): the queue entry of the row first built at the top. The
+  /// initial scroll measures that row through a GlobalKey; the key stays with
+  /// the entry, so a remote taking the top row out never hands it to the row
+  /// that moves up into its place within one frame.
+  int? _firstRowId;
+
+  @override
+  ScrollController get queueScrollController => _initialScroll.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    focusPlayingQueueRowOnOpen(); // Fork (#118)
+  }
 
   @override
   void dispose() {
@@ -61,46 +78,76 @@ class _QueueSheetState extends State<QueueSheet> {
               ),
             );
           } else {
-            final currentIndex = items.indexWhere((item) => playbackState.playQueueItemIdFor(item) == currentItemID);
+            // Fork (#118): rows are known by their queue entry. With no
+            // playing entry, no row is current (null == null marked them all).
+            final rowIds = [for (final item in items) playbackState.playQueueItemIdFor(item)];
+            final currentIndex = currentItemID == null ? -1 : rowIds.indexOf(currentItemID);
+            _firstRowId ??= rowIds.first;
             _initialScroll.maybeScrollTo(currentIndex);
+            final canEdit = queuePanelCanEdit(playbackState, currentIndex: currentIndex);
 
             content = ListView.builder(
               shrinkWrap: true,
               controller: _initialScroll.controller,
               itemCount: items.length,
+              // Fork (#118): a moved row keeps its element, so its focus too.
+              findChildIndexCallback: (key) {
+                final index = key is ValueKey<int> ? rowIds.indexOf(key.value) : -1;
+                return index < 0 ? null : index;
+              },
               itemBuilder: (context, index) {
                 final item = items[index];
-                final isCurrent = playbackState.playQueueItemIdFor(item) == currentItemID;
+                final isCurrent = index == currentIndex;
+                final rowId = rowIds[index];
 
                 final primaryColor = Theme.of(context).colorScheme.primary;
-                return FocusableListTile(
-                  key: index == 0 ? _initialScroll.firstItemKey : null,
-                  leading: _buildThumbnail(context, item, isCurrent, hideSpoilers: hideSpoilers),
-                  title: Text(
-                    item.title ?? '',
-                    style: TextStyle(
-                      color: isCurrent ? primaryColor : null,
-                      fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal,
+                // Fork (#118): the ⋮ edit menu on rows after the playing one.
+                return QueueEditRow(
+                  key: rowId == null ? null : ValueKey<int>(rowId),
+                  edits: canEdit ? queueRowEdits(items, index: index, currentIndex: currentIndex) : const {},
+                  enabled: !queueEditInFlight,
+                  onEdit: (request) => runQueueEdit(request, items),
+                  builder: (context, menuButton, openMenu) => FocusableListTile(
+                    key: (rowId == null ? index == 0 : rowId == _firstRowId) ? _initialScroll.firstItemKey : null,
+                    focusNode: rowId == null ? null : queueRowFocusNode(rowId),
+                    leading: _buildThumbnail(context, item, isCurrent, hideSpoilers: hideSpoilers),
+                    title: Text(
+                      item.title ?? '',
+                      style: TextStyle(
+                        color: isCurrent ? primaryColor : null,
+                        fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal,
+                      ),
+                      maxLines: 1,
+                      overflow: .ellipsis,
                     ),
-                    maxLines: 1,
-                    overflow: .ellipsis,
-                  ),
-                  subtitle: Text(
-                    formatQueueItemSubtitle(item),
-                    style: TextStyle(
-                      color: isCurrent ? primaryColor.withValues(alpha: 0.7) : tokens(context).textMuted,
-                      fontSize: 12,
+                    subtitle: Text(
+                      formatQueueItemSubtitle(item),
+                      style: TextStyle(
+                        color: isCurrent ? primaryColor.withValues(alpha: 0.7) : tokens(context).textMuted,
+                        fontSize: 12,
+                      ),
+                      maxLines: 1,
+                      overflow: .ellipsis,
                     ),
-                    maxLines: 1,
-                    overflow: .ellipsis,
+                    trailing: isCurrent
+                        ? AppIcon(Symbols.play_circle_rounded, fill: 1, color: primaryColor)
+                        : menuButton,
+                    onLongPress: openMenu,
+                    onTap: () {
+                      widget.onItemSelected(item);
+                      OverlaySheetController.of(context).close();
+                    },
                   ),
-                  trailing: isCurrent ? AppIcon(Symbols.play_circle_rounded, fill: 1, color: primaryColor) : null,
-                  onTap: () {
-                    widget.onItemSelected(item);
-                    OverlaySheetController.of(context).close();
-                  },
                 );
               },
+            );
+            // Fork (#118): a thin bar over the list while a hand edit runs.
+            content = Stack(
+              children: [
+                content,
+                if (queueEditInFlight)
+                  const Positioned(top: 0, left: 0, right: 0, child: LinearProgressIndicator(minHeight: 2)),
+              ],
             );
           }
 

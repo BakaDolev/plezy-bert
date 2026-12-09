@@ -44,6 +44,7 @@ PlayQueueResponse _queue({
   int? totalCount,
   int? size,
   List<MediaItem>? items,
+  int? version,
 }) {
   return PlayQueueResponse(
     playQueueID: playQueueID,
@@ -52,6 +53,7 @@ PlayQueueResponse _queue({
     playQueueTotalCount: totalCount,
     size: size,
     items: items,
+    playQueueVersion: version,
   );
 }
 
@@ -617,6 +619,260 @@ void main() {
       final p = PlaybackStateProvider();
       addTearDown(p.dispose);
       expect(p.sameFileSiblings(_itemWithFile('e24', 1, fileA), playedPartId: 'part-e24'), isEmpty);
+    });
+  });
+
+  group('queue editing (#118)', () {
+    Future<PlaybackStateProvider> playing({
+      required List<MediaItem> items,
+      required int current,
+      int version = 3,
+      PlayQueueOrigin origin = PlayQueueOrigin.automatic,
+    }) async {
+      final p = PlaybackStateProvider();
+      addTearDown(p.dispose);
+      await p.setPlaybackFromPlayQueue(
+        _queue(playQueueID: 7, selectedItemID: current, totalCount: items.length, items: items, version: version),
+        null,
+        origin: origin,
+      );
+      return p;
+    }
+
+    test('refresh reads the window around the playing entry, not the server selection', () async {
+      final a = _item('a', 1001);
+      final b = _item('b', 1002);
+      final p = await playing(items: [a, b], current: 1001);
+      // Plezy moved on to b; the server still selects a.
+      p.setCurrentItem(b);
+      String? requestedCenter;
+      final added = _item('x', 1050);
+      p.setPlayQueueWindowFetcher((playQueueId, {center, window = 50}) async {
+        requestedCenter = center;
+        return _queue(playQueueID: 7, selectedItemID: 1001, totalCount: 3, items: [a, b, added], version: 4);
+      });
+
+      expect(await p.refreshPlayQueueWindow(), isTrue);
+
+      expect(requestedCenter, '1002');
+      expect(p.loadedItems.map((i) => i.id), ['a', 'b', 'x']);
+      expect(p.playQueueTotalCount, 3);
+      expect(p.playQueueVersion, 4);
+      expect(p.currentPlayQueueItemID, 1002, reason: 'a refresh never moves the playing entry');
+    });
+
+    test('a window older than the newest version seen is dropped', () async {
+      final a = _item('a', 1001);
+      final b = _item('b', 1002);
+      final p = await playing(items: [a, b], current: 1001, version: 5);
+      p.setPlayQueueWindowFetcher(
+        (playQueueId, {center, window = 50}) async =>
+            _queue(playQueueID: 7, selectedItemID: 1001, totalCount: 1, items: [a], version: 4),
+      );
+
+      expect(await p.refreshPlayQueueWindow(), isFalse);
+      expect(p.loadedItems.map((i) => i.id), ['a', 'b']);
+      expect(p.playQueueVersion, 5);
+    });
+
+    test('a slow read that started before an edit cannot undo it', () async {
+      final a = _item('a', 1001);
+      final b = _item('b', 1002);
+      final p = await playing(items: [a], current: 1001, version: 3);
+      final slow = Completer<PlayQueueResponse?>();
+      var reads = 0;
+      p.setPlayQueueWindowFetcher((playQueueId, {center, window = 50}) {
+        reads++;
+        if (reads == 1) return slow.future;
+        return Future.value(_queue(playQueueID: 7, selectedItemID: 1001, totalCount: 2, items: [a, b], version: 4));
+      });
+
+      final stale = p.refreshPlayQueueWindow();
+      expect(await p.refreshPlayQueueWindow(), isTrue);
+      slow.complete(_queue(playQueueID: 7, selectedItemID: 1001, totalCount: 1, items: [a], version: 3));
+
+      expect(await stale, isFalse);
+      expect(p.loadedItems.map((i) => i.id), ['a', 'b']);
+      expect(p.playQueueVersion, 4);
+    });
+
+    test('a window without the playing entry is rejected', () async {
+      final a = _item('a', 1001);
+      final b = _item('b', 1002);
+      final p = await playing(items: [a, b], current: 1001);
+      p.setPlayQueueWindowFetcher(
+        (playQueueId, {center, window = 50}) async =>
+            _queue(playQueueID: 7, selectedItemID: 1002, totalCount: 2, items: [b, _item('c', 1003)], version: 4),
+      );
+
+      expect(await p.refreshPlayQueueWindow(), isFalse);
+      expect(p.loadedItems.map((i) => i.id), ['a', 'b']);
+      expect(p.playQueueVersion, 3, reason: 'a rejected window does not count as seen');
+    });
+
+    test('refresh needs a server queue and a window reader', () async {
+      final idle = PlaybackStateProvider();
+      addTearDown(idle.dispose);
+      expect(await idle.refreshPlayQueueWindow(), isFalse);
+
+      final noReader = await playing(items: [_item('a', 1001)], current: 1001);
+      expect(await noReader.refreshPlayQueueWindow(), isFalse);
+
+      final local = PlaybackStateProvider();
+      addTearDown(local.dispose);
+      local.setPlaybackFromLocalQueue(LocalPlayQueue(items: [_miItem('a', 0)], currentIndex: 0));
+      local.setPlayQueueWindowFetcher(
+        (playQueueId, {center, window = 50}) async => fail('a local queue has no server'),
+      );
+      expect(await local.refreshPlayQueueWindow(), isFalse);
+      expect(local.playQueueVersion, isNull);
+    });
+
+    test('origin and the entries added by hand belong to one queue', () async {
+      final p = await playing(items: [_item('a', 1001)], current: 1001, origin: PlayQueueOrigin.explicit);
+      expect(p.playQueueOrigin, PlayQueueOrigin.explicit);
+      expect(p.playQueueVersion, 3);
+      expect(p.handAddedPlayQueueItemIds, isEmpty);
+
+      p.recordHandAddedItems(7, [1050, 1051]);
+      p.recordHandAddedItems(99, [5000]);
+      expect(p.handAddedPlayQueueItemIds, [1050, 1051]);
+      p.forgetPlayQueueItems(7, [1050]);
+      p.forgetPlayQueueItems(99, [1051]);
+      expect(p.handAddedPlayQueueItemIds, [1051]);
+
+      // A new queue starts clean, automatic unless the launcher says otherwise.
+      await p.setPlaybackFromPlayQueue(
+        _queue(playQueueID: 8, selectedItemID: 2001, totalCount: 1, items: [_item('b', 2001)]),
+        null,
+      );
+      expect(p.playQueueOrigin, PlayQueueOrigin.automatic);
+      expect(p.handAddedPlayQueueItemIds, isEmpty);
+      expect(p.playQueueVersion, isNull);
+
+      p.recordHandAddedItems(8, [2050]);
+      p.clearShuffle();
+      expect(p.handAddedPlayQueueItemIds, isEmpty);
+      expect(p.playQueueVersion, isNull);
+    });
+
+    test('an entry added by hand is forgotten once it plays or is behind the playing one', () async {
+      final a = _item('a', 1001);
+      final x = _item('x', 1050);
+      final b = _item('b', 1002);
+      final y = _item('y', 1051);
+      final p = await playing(items: [a, x, b, y], current: 1001);
+      p.recordHandAddedItems(7, [1050, 1051]);
+
+      p.setCurrentItem(x);
+      expect(p.handAddedPlayQueueItemIds, [1051], reason: 'x is playing: it can never be ahead again');
+
+      p.recordHandAddedItems(7, [1052]);
+      p.setPlayQueueWindowFetcher(
+        (playQueueId, {center, window = 50}) async => _queue(
+          playQueueID: 7,
+          selectedItemID: 1001,
+          totalCount: 5,
+          items: [a, x, b, y, _item('z', 1052)],
+          version: 4,
+        ),
+      );
+      p.setCurrentItem(b);
+      expect(p.handAddedPlayQueueItemIds, [1051, 1052], reason: 'both still ahead of b');
+      expect(await p.refreshPlayQueueWindow(), isTrue);
+      p.setCurrentItem(y);
+      expect(p.handAddedPlayQueueItemIds, [1052]);
+    });
+
+    test('a published window forgets hand-added entries now behind the playing one', () async {
+      final a = _item('a', 1001);
+      final b = _item('b', 1002);
+      final p = await playing(items: [a, b], current: 1002);
+      // Recorded while the window did not show it; the server has it before b.
+      p.recordHandAddedItems(7, [1050]);
+      p.setPlayQueueWindowFetcher(
+        (playQueueId, {center, window = 50}) async =>
+            _queue(playQueueID: 7, selectedItemID: 1001, totalCount: 3, items: [a, _item('x', 1050), b], version: 4),
+      );
+
+      expect(await p.refreshPlayQueueWindow(), isTrue);
+      expect(p.handAddedPlayQueueItemIds, isEmpty);
+    });
+
+    group('an edit the server took but the player could not read back', () {
+      test('a removed next entry is no longer next (red team P2)', () async {
+        final p = await playing(
+          items: [_item('h', 1), _item('cur', 2), _item('x', 3), _item('y', 4)],
+          current: 2,
+          origin: PlayQueueOrigin.explicit,
+        );
+        var reads = 0;
+        p.setPlayQueueWindowFetcher((playQueueId, {center, window = 50}) async {
+          reads++;
+          throw Exception('network blip');
+        });
+        expect(await p.refreshPlayQueueWindow(), isFalse);
+
+        p.applyUnconfirmedQueueEdit(7, removed: [3]);
+
+        expect(p.loadedItems.map((i) => i.id), ['h', 'cur', 'y']);
+        expect(p.playQueueTotalCount, 3);
+        final next = await p.getNextEpisode('cur');
+        expect(next.item?.id, 'y');
+        expect(reads, 1, reason: 'the next entry is in the window');
+      });
+
+      test('an entry added past the last loaded one makes the end read the server again (red team P3)', () async {
+        final cur = _item('cur', 2);
+        final p = await playing(items: [_item('a', 1), cur], current: 2, origin: PlayQueueOrigin.explicit);
+        var failing = true;
+        var reads = 0;
+        p.setPlayQueueWindowFetcher((playQueueId, {center, window = 50}) async {
+          reads++;
+          if (failing) throw Exception('network blip');
+          return _queue(
+            playQueueID: 7,
+            selectedItemID: 1,
+            totalCount: 3,
+            items: [_item('a', 1), cur, _item('z', 3)],
+            version: 4,
+          );
+        });
+        expect(await p.refreshPlayQueueWindow(), isFalse);
+
+        p.applyUnconfirmedQueueEdit(7, added: 1);
+        expect(p.playQueueTotalCount, 3);
+        failing = false;
+        final readsBefore = reads;
+        final next = await p.getNextEpisode('cur');
+
+        expect(reads - readsBefore, 1, reason: 'the end is no longer taken from a stale total');
+        expect(next.status, QueueNavigationStatus.found);
+        expect(next.item?.id, 'z');
+      });
+
+      test('a moved entry takes its new place', () async {
+        final p = await playing(
+          items: [_item('cur', 1), _item('a', 2), _item('b', 3), _item('c', 4)],
+          current: 1,
+          origin: PlayQueueOrigin.explicit,
+        );
+
+        p.applyUnconfirmedQueueEdit(7, moved: (item: 4, after: 1));
+
+        expect(p.loadedItems.map((i) => i.id), ['cur', 'c', 'a', 'b']);
+        expect(p.playQueueTotalCount, 4);
+        expect((await p.getNextEpisode('cur')).item?.id, 'c');
+      });
+
+      test('only for the queue the edit was made on', () async {
+        final p = await playing(items: [_item('cur', 1), _item('a', 2)], current: 1);
+
+        p.applyUnconfirmedQueueEdit(99, removed: [2], added: 3);
+
+        expect(p.loadedItems.map((i) => i.id), ['cur', 'a']);
+        expect(p.playQueueTotalCount, 2);
+      });
     });
   });
 }

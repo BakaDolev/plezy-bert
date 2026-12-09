@@ -105,6 +105,8 @@ extension _VideoPlayerCompanionCommandMethods on VideoPlayerScreenState {
     receiver.onSetSpeed = _setSpeedFromCriteria;
     receiver.onSetSecondarySubtitleTrack = _selectSecondarySubtitleFromCriteria;
     receiver.onSetZoom = _applyZoomFromCriteria;
+    receiver.onQueueEdit = _onRemoteQueueEdit; // Fork (#118)
+    _offerQueueEditsToPanel(); // Fork (#118): the Queue panel's row menus.
     receiver.onCommandHandled = _notifyCompanionRemoteStateChanged;
 
     // The base binding sends the bare playerActive frame; this adds the
@@ -128,6 +130,7 @@ extension _VideoPlayerCompanionCommandMethods on VideoPlayerScreenState {
   void _removeCompanionCommandSlots() {
     _companionNowPlayingTimer?.cancel();
     _companionNowPlayingTimer = null;
+    _queueEdit.withdrawFromPanel(); // Fork (#118): guarded by its own owner check.
     final receiver = CompanionRemoteReceiver.instance;
     if (!identical(receiver.playerOwner, _companionRemote)) {
       _companionRemoteProvider = null;
@@ -149,6 +152,7 @@ extension _VideoPlayerCompanionCommandMethods on VideoPlayerScreenState {
     receiver.onSetSpeed = null;
     receiver.onSetSecondarySubtitleTrack = null;
     receiver.onSetZoom = null;
+    receiver.onQueueEdit = null;
     receiver.onCommandHandled = null;
     _sendNowPlaying(active: false);
     _companionRemoteProvider = null;

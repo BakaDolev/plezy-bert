@@ -1937,6 +1937,92 @@ void main() {
       expect(query, containsPair('duration', '1200000'));
     });
   });
+
+  group('queue edit calls (#118)', () {
+    http.Response container(Map<String, dynamic> body) =>
+        http.Response(jsonEncode({'MediaContainer': body}), 200, headers: {'content-type': 'application/json'});
+
+    test('an add is a plain PUT without next, and names the new entry', () async {
+      final requests = <http.Request>[];
+      final client = makeClient((request) async {
+        requests.add(request);
+        return container({
+          'playQueueID': 7,
+          'playQueueVersion': 5,
+          'playQueueLastAddedItemID': '1050',
+          'playQueueSelectedItemID': 1001,
+          'playQueueTotalCount': 3,
+          'Metadata': [
+            {'playQueueItemID': 1001, 'ratingKey': '11', 'type': 'episode'},
+          ],
+        });
+      });
+      addTearDown(client.close);
+
+      final reply = await client.addToPlayQueue(
+        7,
+        'server://machine-1/com.plexapp.plugins.library/library/metadata/22',
+      );
+
+      expect(requests.single.method, 'PUT');
+      expect(requests.single.url.path, '/playQueues/7');
+      expect(requests.single.url.queryParameters, {
+        'uri': 'server://machine-1/com.plexapp.plugins.library/library/metadata/22',
+      });
+      expect(reply.playQueueVersion, 5);
+      expect(reply.playQueueLastAddedItemID, 1050);
+    });
+
+    test('a move always says after which entry; a remove is a DELETE', () async {
+      final requests = <http.Request>[];
+      final client = makeClient((request) async {
+        requests.add(request);
+        return http.Response('', 200);
+      });
+      addTearDown(client.close);
+
+      await client.movePlayQueueItem(7, 1003, 1001);
+      await client.removePlayQueueItem(7, 1003);
+
+      expect(requests.first.method, 'PUT');
+      expect(requests.first.url.path, '/playQueues/7/items/1003/move');
+      expect(requests.first.url.queryParameters, {'after': '1001'});
+      expect(requests.last.method, 'DELETE');
+      expect(requests.last.url.path, '/playQueues/7/items/1003');
+    });
+
+    test('a missing entry comes back as a 404', () async {
+      final client = makeClient((_) async => http.Response('', 404));
+      addTearDown(client.close);
+
+      final is404 = throwsA(isA<MediaServerHttpException>().having((e) => e.statusCode, 'statusCode', 404));
+      await expectLater(client.movePlayQueueItem(7, 1003, 1001), is404);
+      await expectLater(client.removePlayQueueItem(7, 1003), is404);
+    });
+
+    test('an add that times out is not sent again to another endpoint', () async {
+      const primary = 'https://plex.example.com';
+      const fallback = 'https://plex-fallback.example.com';
+      final puts = <String>[];
+      final client = testPlexClient(
+        serverId: publicServerId,
+        profileScopeId: defaultProfileScopeId,
+        httpClient: MockClient((request) async {
+          if (request.method == 'PUT') puts.add(request.url.host);
+          throw TimeoutException('no answer');
+        }),
+        prioritizedEndpoints: const [primary, fallback],
+        endpointProbeHttpClientFactory: () => MockClient((request) async => http.Response('', 200)),
+      );
+      addTearDown(client.close);
+
+      await expectLater(
+        client.addToPlayQueue(7, 'server://machine-1/com.plexapp.plugins.library/library/metadata/22'),
+        throwsA(isA<MediaServerHttpException>().having((e) => e.isTransient, 'isTransient', isTrue)),
+      );
+      expect(puts, ['plex.example.com']);
+    });
+  });
 }
 
 class _AbortAwareActivitiesClient extends http.BaseClient {

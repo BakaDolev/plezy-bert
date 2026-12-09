@@ -173,6 +173,7 @@ class PlexPlayQueueLauncher extends MediaListPlaybackLauncher {
           libraryTitle: sourceLibraryTitle,
           selectedItem: selectedKey != null ? _resolveSelectedMediaItem(playQueue) : null,
           shuffle: shuffle,
+          origin: PlayQueueOrigin.explicit,
         );
       },
     );
@@ -290,6 +291,7 @@ class PlexPlayQueueLauncher extends MediaListPlaybackLauncher {
           shuffle: shuffle,
           libraryId: libraryId,
           libraryTitle: libraryTitle,
+          origin: PlayQueueOrigin.explicit,
         );
       },
     );
@@ -340,6 +342,7 @@ class PlexPlayQueueLauncher extends MediaListPlaybackLauncher {
           shuffle: false,
           copyServerInfo: true,
           isLaunchCurrent: isLaunchCurrent,
+          origin: PlayQueueOrigin.explicit,
         );
       },
     );
@@ -429,6 +432,8 @@ class PlexPlayQueueLauncher extends MediaListPlaybackLauncher {
     MediaItem? selectedItem,
     bool copyServerInfo = false,
     bool Function()? isLaunchCurrent,
+    // Fork (#118): where "add to the end" goes while this queue plays.
+    PlayQueueOrigin origin = PlayQueueOrigin.automatic,
   }) async {
     if (playQueue == null || playQueue.items == null || playQueue.items!.isEmpty) {
       return const PlayQueueEmpty();
@@ -452,7 +457,7 @@ class PlexPlayQueueLauncher extends MediaListPlaybackLauncher {
               librarySectionTitle: libraryTitle,
             ),
     );
-    await playbackState.setPlaybackFromPlayQueue(playQueue, ratingKey);
+    await playbackState.setPlaybackFromPlayQueue(playQueue, ratingKey, origin: origin);
 
     if (!context.mounted && navigateForTesting == null) {
       return const PlayQueueError('Context not mounted');

@@ -34,6 +34,8 @@ mixin _PlexPlayQueueMethods on _PlexClientInternals {
       playQueueTotalCount: flexibleInt(container['playQueueTotalCount']),
       size: flexibleInt(container['size']),
       items: items,
+      playQueueVersion: playQueueVersion,
+      playQueueLastAddedItemID: flexibleInt(container['playQueueLastAddedItemID']),
     );
   }
 
@@ -202,5 +204,35 @@ mixin _PlexPlayQueueMethods on _PlexClientInternals {
           (item) => item is PlexMediaItem && item.playQueueItemId == selectedId && item.id == itemKey,
         ) ??
         false;
+  }
+
+  // Fork (#118): editing a queue while it plays. The three calls below are
+  // plain requests on the current endpoint, never replayed on another one: a
+  // replayed add queues the item twice. Each throws on failure; a missing
+  // queue item comes back as a [MediaServerHttpException] with status 404.
+
+  /// Add the item named by [uri] (see [buildMetadataUri]). Sent without
+  /// `next`: Plex places it after the queue's selected item, which Plezy's
+  /// playback never moves, so callers put it in place with [movePlayQueueItem].
+  /// The reply's `playQueueLastAddedItemID` names the new entry.
+  Future<PlayQueueResponse> addToPlayQueue(int playQueueId, String uri) async {
+    final response = await _http.put('/playQueues/$playQueueId', queryParameters: {'uri': uri});
+    throwIfHttpError(response);
+    return _parsePlayQueueResponse(response.data);
+  }
+
+  /// Move [itemId] to just after [afterItemId]. `after` is required: without
+  /// it Plex moves the item to the very top, ahead of the one playing.
+  Future<void> movePlayQueueItem(int playQueueId, int itemId, int afterItemId) async {
+    final response = await _http.put(
+      '/playQueues/$playQueueId/items/$itemId/move',
+      queryParameters: {'after': afterItemId},
+    );
+    throwIfHttpError(response);
+  }
+
+  Future<void> removePlayQueueItem(int playQueueId, int itemId) async {
+    final response = await _http.delete('/playQueues/$playQueueId/items/$itemId');
+    throwIfHttpError(response);
   }
 }

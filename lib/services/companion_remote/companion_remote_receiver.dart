@@ -5,6 +5,7 @@ import '../../focus/input_mode_tracker.dart';
 import '../../models/companion_remote/remote_command.dart';
 import '../../utils/app_logger.dart';
 import '../../utils/key_event_simulator.dart';
+import 'play_queue_editor.dart';
 
 class CompanionRemoteReceiver {
   CompanionRemoteReceiver._();
@@ -67,6 +68,18 @@ class CompanionRemoteReceiver {
   /// Fork: `switchProfile` (55), handled at the app root by
   /// RemoteProfileSwitcher; the payload carries the PIN, so never log it.
   void Function(Map<String, dynamic> data)? onSwitchProfile;
+
+  /// Fork (#118): `queueEdit` (58). The open player handles it; with none,
+  /// [queueEditFallback] (installed by MainScreen) answers. Every request gets
+  /// exactly one `queueState` (59), sent through [sendQueueState].
+  void Function(QueueEditRequest request, QueueEditReply reply)? onQueueEdit;
+  void Function(QueueEditRequest request, QueueEditReply reply)? queueEditFallback;
+  void Function(Map<String, dynamic> data)? sendQueueState;
+
+  /// Fork (#118): true while a remote launch is replacing the open player
+  /// (installed by MainScreen). Its queue is about to go, so a `queueEdit` is
+  /// answered `busy` before it reaches that player.
+  bool Function()? queueEditBusy;
 
   /// Called after any command that could have changed playback state, so the
   /// active player can push a fresh state frame instead of leaving the
@@ -173,8 +186,7 @@ class CompanionRemoteReceiver {
       case RemoteCommandType.playQueue:
         {
           // Checked, not cast: a wrong type must not throw out of the handler.
-          final rawServerId = command.data?['serverId'];
-          final queueServerId = rawServerId is String && rawServerId.trim().isNotEmpty ? rawServerId : null;
+          final queueServerId = parseRemoteServerId(command.data?['serverId']);
           final ratingKeys = parsePlayQueueRatingKeys(command.data?['ratingKeys']);
           if (queueServerId != null && ratingKeys != null) {
             onPlayQueueAction?.call(queueServerId, ratingKeys);
@@ -235,6 +247,11 @@ class CompanionRemoteReceiver {
         if (enabled != null) onSetFullscreen?.call(enabled);
       case RemoteCommandType.switchProfile:
         onSwitchProfile?.call(command.data ?? const {});
+      case RemoteCommandType.queueEdit:
+        // The handler sends state itself once the edit has landed; a frame
+        // from here would still show the queue as it was.
+        _dispatchQueueEdit(command.data);
+        return;
 
       case RemoteCommandType.fullscreen:
         if (onFullscreen != null) {
@@ -252,6 +269,7 @@ class CompanionRemoteReceiver {
       case RemoteCommandType.disconnect:
       case RemoteCommandType.syncState:
       case RemoteCommandType.switchProfileResult:
+      case RemoteCommandType.queueState:
         return;
 
       default:
@@ -260,6 +278,34 @@ class CompanionRemoteReceiver {
     }
 
     onCommandHandled?.call();
+  }
+
+  /// Fork (#118): answer a bad request with `invalid` rather than dropping
+  /// it, and one with nobody to handle it with `noQueue`.
+  void _dispatchQueueEdit(Map<String, dynamic>? data) {
+    final parsed = parseQueueEditRequest(data);
+    final reply = QueueEditReply(requestId: parsed.requestId, op: parsed.op, send: sendQueueState);
+    final request = parsed.request;
+    if (request == null) {
+      appLogger.w('CompanionRemoteReceiver: queueEdit request is malformed');
+      reply(QueueEditResult.invalid);
+      return;
+    }
+    if (queueEditBusy?.call() ?? false) {
+      reply(QueueEditResult.busy);
+      return;
+    }
+    final handler = onQueueEdit ?? queueEditFallback;
+    if (handler == null) {
+      reply(QueueEditResult.noQueue);
+      return;
+    }
+    try {
+      handler(request, reply);
+    } catch (e, st) {
+      appLogger.e('CompanionRemoteReceiver: queueEdit handler threw', error: e, stackTrace: st);
+      if (!reply.sent) reply(QueueEditResult.failed);
+    }
   }
 
   /// Drive playback directly when a player is attached, so a controller that
@@ -296,7 +342,11 @@ bool _isViewerInput(RemoteCommandType type) => switch (type) {
   RemoteCommandType.disconnect ||
   RemoteCommandType.syncState ||
   RemoteCommandType.switchProfile ||
-  RemoteCommandType.switchProfileResult => false,
+  RemoteCommandType.switchProfileResult ||
+  // Fork (#118): reading back or editing the queue is not someone at the
+  // screen; promoting it would hide the desktop cursor on every read.
+  RemoteCommandType.queueEdit ||
+  RemoteCommandType.queueState => false,
   RemoteCommandType.dpadUp ||
   RemoteCommandType.dpadDown ||
   RemoteCommandType.dpadLeft ||
@@ -356,8 +406,8 @@ const maxPlayQueueItems = 500;
 /// holds anything but a Plex ratingKey. Keys become part of a metadata URI, so
 /// only a positive whole number of up to 10 digits passes: a comma or slash
 /// would change which items are queued.
-List<String>? parsePlayQueueRatingKeys(Object? raw) {
-  if (raw is! List || raw.isEmpty || raw.length > maxPlayQueueItems) return null;
+List<String>? parsePlayQueueRatingKeys(Object? raw, {int maxItems = maxPlayQueueItems}) {
+  if (raw is! List || raw.isEmpty || raw.length > maxItems) return null;
   final keys = <String>[];
   for (final entry in raw) {
     final key = switch (entry) {
@@ -373,3 +423,60 @@ List<String>? parsePlayQueueRatingKeys(Object? raw) {
 
 final _ratingKeyPattern = RegExp(r'^[1-9][0-9]{0,9}$');
 const _maxRatingKey = 9999999999;
+
+/// A remote's server id: a non-blank string, else null. Checked, not cast: a
+/// wrong type must not throw out of the handler.
+String? parseRemoteServerId(Object? raw) => raw is String && raw.trim().isNotEmpty ? raw : null;
+
+/// Fork (#118): a `queueEdit` request (COMPANION_PROTOCOL.md §4e), or null
+/// with whatever its reply may echo when anything is off. Fields an op does
+/// not use are ignored.
+QueueEditParseResult parseQueueEditRequest(Object? data) {
+  if (data is! Map) return const QueueEditParseResult();
+  final rawRequestId = data['requestId'];
+  final requestId = rawRequestId is String && rawRequestId.length <= maxQueueEditRequestIdLength ? rawRequestId : null;
+  final op = switch (data['op']) {
+    'get' => QueueEditOp.get,
+    'add' => QueueEditOp.add,
+    'remove' => QueueEditOp.remove,
+    'move' => QueueEditOp.move,
+    _ => null,
+  };
+  // A number is refused as a requestId, but echoed as a string so the
+  // controller can still tell which request was refused.
+  final echoedId = requestId ?? (rawRequestId is num ? '$rawRequestId' : null);
+  final invalid = QueueEditParseResult(requestId: echoedId, op: op?.name);
+  if (op == null || (rawRequestId != null && requestId == null)) return invalid;
+
+  QueueEditParseResult valid(QueueEditRequest request) =>
+      QueueEditParseResult(request: request, requestId: requestId, op: op.name);
+
+  switch (op) {
+    case QueueEditOp.get:
+      return valid(QueueEditRequest(op: op, requestId: requestId));
+    case QueueEditOp.add:
+      final serverId = parseRemoteServerId(data['serverId']);
+      final ratingKeys = parsePlayQueueRatingKeys(data['ratingKeys'], maxItems: maxQueueEditKeys);
+      final position = switch (data['position']) {
+        'next' => QueueEditPosition.next,
+        'end' => QueueEditPosition.end,
+        _ => null,
+      };
+      if (serverId == null || ratingKeys == null || position == null) return invalid;
+      return valid(
+        QueueEditRequest(op: op, requestId: requestId, serverId: serverId, ratingKeys: ratingKeys, position: position),
+      );
+    case QueueEditOp.remove:
+    case QueueEditOp.move:
+      final item = _queueItemId(data['item']);
+      final after = op == QueueEditOp.move ? _queueItemId(data['after']) : null;
+      if (item == null || (op == QueueEditOp.move && after == null)) return invalid;
+      final rawRatingKey = data['ratingKey'];
+      final ratingKey = rawRatingKey == null ? null : parsePlayQueueRatingKeys([rawRatingKey])?.single;
+      if (rawRatingKey != null && ratingKey == null) return invalid;
+      return valid(QueueEditRequest(op: op, requestId: requestId, item: item, after: after, ratingKey: ratingKey));
+  }
+}
+
+/// A `playQueueItemID`: a positive whole number.
+int? _queueItemId(Object? raw) => raw is int && raw > 0 ? raw : null;

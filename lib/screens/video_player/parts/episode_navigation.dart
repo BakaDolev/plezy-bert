@@ -45,6 +45,12 @@ extension _VideoPlayerEpisodeNavigationMethods on VideoPlayerScreenState {
   Future<void> _navigateToPreviousItem() => widget.isLive ? _switchLiveChannel(-1) : _restartOrPlayPrevious();
 
   Future<void> _playNext() async {
+    // Fork (#118): a queue edit in flight can change what comes next; read
+    // the target once it has landed. An edit that replaced the Up Next
+    // target resets the completion latch, so whether this advance came from
+    // the end of the video is read before the wait.
+    final latchedBeforeQueueEdit = _episode.completionLatch.triggered;
+    if (_queueEdit.editing) await _queueEdit.waitForIdle();
     if (!_canNavigateMediaItems()) return;
     if (!mounted) return;
     if (_episode.next == null || _episode.isLoadingNext) return;
@@ -54,7 +60,7 @@ extension _VideoPlayerEpisodeNavigationMethods on VideoPlayerScreenState {
     // before the prompt state below is cleared — a transiently failed advance
     // from EOF re-presents the Play Next prompt instead of parking on the
     // finished episode's last frame (#1867).
-    final wasAtCompletion = _episode.completionLatch.triggered;
+    final wasAtCompletion = _episode.completionLatch.triggered || latchedBeforeQueueEdit; // Fork (#118)
 
     _episode.autoPlayTimer?.cancel();
     _unfocusPlayNextPrompt();
@@ -72,6 +78,7 @@ extension _VideoPlayerEpisodeNavigationMethods on VideoPlayerScreenState {
   }
 
   Future<void> _playPrevious() async {
+    if (_queueEdit.editing) await _queueEdit.waitForIdle(); // Fork (#118), as in _playNext.
     if (!_canNavigateMediaItems()) return;
     if (_episode.previous == null || _episode.isLoadingPrevious) return;
 
